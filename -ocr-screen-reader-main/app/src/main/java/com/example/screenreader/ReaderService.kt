@@ -1,10 +1,12 @@
 package com.example.screenreader
 
+import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.media.AudioAttributes
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
@@ -38,6 +40,7 @@ class ReaderService : AccessibilityService() {
     private val longReplayMs = 600L          // length of the long press sent to the app
     private var paused = false
     private val prefs by lazy { getSharedPreferences("sr", Context.MODE_PRIVATE) }
+    private val readImages get() = prefs.getBoolean("read_images", false)   // off = text data only, on = OCR only
     private val alwaysOn get() = prefs.getBoolean("always_on", false)
     private var selecting = false
     private var quiet = false          // armed but not tinted yet, so the first screenshot is clean
@@ -62,6 +65,11 @@ class ReaderService : AccessibilityService() {
         tts?.shutdown()
         tts = TextToSpeech(this, TextToSpeech.OnInitListener { st ->
             if (st == TextToSpeech.SUCCESS) {
+                // Speak on the accessibility volume stream (like TalkBack / Select to Speak)
+                tts?.setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build())
                 ready = true
                 pending?.let { say(it) }; pending = null
             } else toast("TTS error: check your Text-to-speech settings")
@@ -88,14 +96,19 @@ class ReaderService : AccessibilityService() {
         if (btn.isAttachedToWindow) wm.updateViewLayout(btn, lp)
     }
 
-    // Full-screen layer: invisible in always-on mode, lightly tinted while "select to speak" is armed
+    // Full-screen layer: invisible in always-on mode, yellow outline around the screen while "select to speak" is armed
     private inner class SelView(ctx: Context) : View(ctx) {
         var tint = false
         var rect: RectF? = null
-        private val box = Paint().apply { color = 0xFFFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 6f }
-        private val boxFill = Paint().apply { color = 0x55E5173F; style = Paint.Style.FILL }
+        private val d = ctx.resources.displayMetrics.density
+        private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFD600.toInt(); style = Paint.Style.STROKE; strokeWidth = 8f * d }
+        private val box = Paint().apply { color = 0xFFFFD600.toInt(); style = Paint.Style.STROKE; strokeWidth = 6f }
+        private val boxFill = Paint().apply { color = 0x55FFD600; style = Paint.Style.FILL }
         override fun onDraw(c: Canvas) {
-            if (tint) c.drawColor(0x30E5173F)
+            if (tint) {
+                val h = border.strokeWidth / 2f
+                c.drawRoundRect(h, h, width - h, height - h, 28f * d, 28f * d, border)
+            }
             rect?.let { c.drawRect(it, boxFill); c.drawRect(it, box) }
         }
     }
@@ -105,7 +118,7 @@ class ReaderService : AccessibilityService() {
         overlay.tint = selecting && !quiet
         overlay.invalidate()
         btn.text = if (!alwaysOn) (if (selecting) "👆" else "🔊") else if (paused) "⏸" else "⏹"
-        btn.visibility = View.VISIBLE
+        btn.visibility = if (prefs.getBoolean("show_float", true)) View.VISIBLE else View.GONE
     }
 
     // Select to speak: tap the button, then tap text (or drag over an area). Nothing watches touches until then.
@@ -114,9 +127,11 @@ class ReaderService : AccessibilityService() {
         overlay.rect = null
         // Start reading the whole screen right now, so the text is ready by the time you tap it
         token++; preOcr = null; ocrWant = false; wantArea = null
-        val live = liveText()
-        if (live != null) { preOcr = live; preAt = System.currentTimeMillis(); quiet = false }
-        else { quiet = true; if (!ocrBusy) startOcr() }
+        if (readImages) {
+            val live = liveText()
+            if (live != null) { preOcr = live; preAt = System.currentTimeMillis(); quiet = false }
+            else { quiet = true; if (!ocrBusy) startOcr() }
+        }
         applyMode()
         overlay.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
         main.removeCallbacks(selectTimeout)
@@ -237,6 +252,25 @@ class ReaderService : AccessibilityService() {
         wm.addView(btn, lp)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         applyMode()
+
+        // Navigation-bar accessibility button (same place as Select to Speak)
+        accessibilityButtonController.registerAccessibilityButtonCallback(navCallback)
+    }
+
+    private var lastNavClick = 0L
+    private val navCallback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
+        override fun onClicked(controller: AccessibilityButtonController) {
+            val now = System.currentTimeMillis()
+            if (now - lastNavClick < 500L) {          // double press = read the whole screen
+                lastNavClick = 0L
+                if (selecting) disarm()
+                tts?.stop()
+                readWhole()
+            } else {
+                lastNavClick = now
+                onTap()                               // single press = select to speak / stop reading
+            }
+        }
     }
 
     private fun handleAlwaysOn(e: MotionEvent) {
@@ -361,9 +395,10 @@ class ReaderService : AccessibilityService() {
 
     private fun readWhole() {
         Thread {
-            val m = if (prefs.getBoolean("use_meta", true)) allText() else null
+            val m = if (!readImages) allText() else null
             main.post {
                 if (m != null) speak(m)
+                else if (!readImages) toast("No text found")
                 else { btn.visibility = View.INVISIBLE; main.postDelayed({ captureAll() }, 200) }
             }
         }.start()
@@ -373,8 +408,12 @@ class ReaderService : AccessibilityService() {
     // 1) the text data apps provide (instant)  2) OCR on a screenshot (games, images)
     private fun readAt(x: Float, y: Float) {
         Thread {
-            val m = if (prefs.getBoolean("use_meta", true)) nodeTextAt(x.toInt(), y.toInt()) else null
-            main.post { if (m != null) speak(m) else ocrRead(x, y) }
+            val m = if (!readImages) nodeTextAt(x.toInt(), y.toInt()) else null
+            main.post {
+                if (m != null) speak(m)
+                else if (!readImages) toast("No text found there")
+                else ocrRead(x, y)
+            }
         }.start()
     }
 
@@ -392,12 +431,8 @@ class ReaderService : AccessibilityService() {
 
     // Started shortly before the hold time ends, so the result is ready when the hold fires
     private fun prefetch() {
-        if (ocrBusy || preOcr != null) return
-        val x = ax; val y = ay
-        Thread {
-            val m = if (prefs.getBoolean("use_meta", true)) nodeTextAt(x.toInt(), y.toInt()) else null
-            if (m == null) main.post { if (!ocrBusy && preOcr == null) startOcr() }
-        }.start()
+        if (!readImages || ocrBusy || preOcr != null) return
+        startOcr()
     }
 
     private fun shot(done: (Bitmap?) -> Unit) {
@@ -507,8 +542,12 @@ class ReaderService : AccessibilityService() {
     // Read everything inside a dragged area
     private fun readRect(area: Rect) {
         Thread {
-            val m = if (prefs.getBoolean("use_meta", true)) collectText { area.contains(it.centerX(), it.centerY()) } else null
-            main.post { if (m != null) speak(m) else ocrRect(area) }
+            val m = if (!readImages) collectText { area.contains(it.centerX(), it.centerY()) } else null
+            main.post {
+                if (m != null) speak(m)
+                else if (!readImages) toast("No text found there")
+                else ocrRect(area)
+            }
         }.start()
     }
 
@@ -546,6 +585,7 @@ class ReaderService : AccessibilityService() {
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
     override fun onInterrupt() { tts?.stop() }
     override fun onDestroy() {
+        try { accessibilityButtonController.unregisterAccessibilityButtonCallback(navCallback) } catch (e: Exception) {}
         if (::btn.isInitialized) wm.removeView(btn)
         if (::overlay.isInitialized) wm.removeView(overlay)
         tts?.shutdown(); super.onDestroy()

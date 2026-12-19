@@ -276,8 +276,10 @@ class MainActivity : Activity() {
         root.addView(button("Text-to-speech settings (engine/voice)") { openTts() })
         newCard(root).apply {
             addView(text("Select to speak", 17f, true, accent))
-            addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere).\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the button to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
+            addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the floating button, or double-press the navigation bar button, to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
         }
+        toggle(root, "Show floating button", "show_float", true,
+            "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
         toggle(root, "Always-on hold to read (advanced)", "always_on", false,
             "Off by default. When on, the app watches every touch so you can rest a finger on text to read it. This can delay taps and swipes in games, so normally use the speaker button instead. With it on, the button only stops reading (long press = pause).")
         toggle(root, "Hold to read", "hold_mode", true,
@@ -293,8 +295,8 @@ class MainActivity : Activity() {
                 startActivityForResult(mpm.createScreenCaptureIntent(), 77)
             } else stopService(Intent(this, CaptureService::class.java))
         }
-        toggle(root, "Use screen text data (faster)", "use_meta", true,
-            "Reads the text apps provide to screen readers, like Select to Speak does. It starts instantly. Games and images do not provide it, so those still use OCR on a screenshot.")
+        toggle(root, "Read images (OCR)", "read_images", false,
+            "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: reads by OCR on a screenshot instead, so text in games and images can be read. OCR does not use the app's text data.")
         slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
         root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
         slider(root, "Button opacity", "opacity", 20, 100, 67) { "$it%" }
