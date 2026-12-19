@@ -1,0 +1,8 @@
+• Select to speak now shows a yellow outline around the whole screen instead of a red tint, and speech uses the Accessibility volume.
+• New "Read images (OCR)" switch in Settings. Off: only the text data apps provide is read. On: text is read by OCR on a screenshot, so games and images work.
+• Navigation bar button: start Select to speak from the accessibility button in the navigation bar, like Google's Select to Speak. Press once to select, double-press to read the whole screen. You can now hide the floating button in Settings.
+• Faster Select to speak: when you tap the speaker button, the app starts reading the screen right away, so the text is ready when you tap it.
+• New optional Live capture (Settings): keeps reading the screen in the background so text is ready even sooner. It is off by default because it uses more battery and Android asks for screen-capture permission.
+• Select to speak: tap the speaker button, then tap text or drag over an area. Long press the button to read the whole screen.
+• No delay while playing: nothing watches your touches until you tap the button. Always-on hold to read is now optional (Advanced).
+• Speech follows your phone's default Text-to-speech engine, and the app updates itself from inside the app.
