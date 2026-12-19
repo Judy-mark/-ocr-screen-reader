@@ -1,0 +1,553 @@
+package com.example.screenreader
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.view.*
+import android.view.WindowManager.LayoutParams.*
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.TextView
+import android.widget.Toast
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+class ReaderService : AccessibilityService() {
+    private lateinit var wm: WindowManager
+    private lateinit var btn: TextView
+    private lateinit var overlay: SelView
+    private lateinit var lp: WindowManager.LayoutParams
+    private lateinit var olp: WindowManager.LayoutParams
+    private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val main = Handler(Looper.getMainLooper())
+    private val dispatchDelay = 20L          // ms between freeing the touch and sending it to the app
+    private val longReplayMs = 600L          // length of the long press sent to the app
+    private var paused = false
+    private val prefs by lazy { getSharedPreferences("sr", Context.MODE_PRIVATE) }
+    private val alwaysOn get() = prefs.getBoolean("always_on", false)
+    private var selecting = false
+    private var quiet = false          // armed but not tinted yet, so the first screenshot is clean
+    private var preAt = 0L
+    private var wantArea: Rect? = null
+    private var selX = 0f
+    private var selY = 0f
+    private val selectTimeout = Runnable { disarm() }
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
+        main.post { applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
+    }
+
+    // ---------------- TTS (follows the system default engine) ----------------
+    private var tts: TextToSpeech? = null
+    private var engine: String? = null
+    private var ready = false
+    private var pending: String? = null
+    private fun curEngine(): String? = Settings.Secure.getString(contentResolver, "tts_default_synth")
+    private fun initTts() {
+        ready = false
+        engine = curEngine()
+        tts?.shutdown()
+        tts = TextToSpeech(this, TextToSpeech.OnInitListener { st ->
+            if (st == TextToSpeech.SUCCESS) {
+                ready = true
+                pending?.let { say(it) }; pending = null
+            } else toast("TTS error: check your Text-to-speech settings")
+        }, engine)
+    }
+    private fun say(t: String) {
+        val k = prefs.getInt("rate", 0)
+        if (k > 0) tts?.setSpeechRate(0.4f + 0.1f * k)   // 0 = follow system
+        tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "sr")
+    }
+    private fun speak(t: String) {
+        if (curEngine() != engine) { pending = t; initTts() }
+        else if (!ready) pending = t
+        else say(t)
+    }
+
+    // ---------------- floating button / overlay ----------------
+    private fun applyStyle() {
+        val size = prefs.getInt("size", 44)
+        val px = (size * resources.displayMetrics.density).toInt()
+        lp.width = px; lp.height = px
+        btn.textSize = size * 0.45f
+        btn.alpha = prefs.getInt("opacity", 67) / 100f
+        if (btn.isAttachedToWindow) wm.updateViewLayout(btn, lp)
+    }
+
+    // Full-screen layer: invisible in always-on mode, lightly tinted while "select to speak" is armed
+    private inner class SelView(ctx: Context) : View(ctx) {
+        var tint = false
+        var rect: RectF? = null
+        private val box = Paint().apply { color = 0xFFFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 6f }
+        private val boxFill = Paint().apply { color = 0x55E5173F; style = Paint.Style.FILL }
+        override fun onDraw(c: Canvas) {
+            if (tint) c.drawColor(0x30E5173F)
+            rect?.let { c.drawRect(it, boxFill); c.drawRect(it, box) }
+        }
+    }
+
+    private fun applyMode() {
+        overlay.visibility = if ((alwaysOn && !paused) || selecting) View.VISIBLE else View.GONE
+        overlay.tint = selecting && !quiet
+        overlay.invalidate()
+        btn.text = if (!alwaysOn) (if (selecting) "👆" else "🔊") else if (paused) "⏸" else "⏹"
+        btn.visibility = View.VISIBLE
+    }
+
+    // Select to speak: tap the button, then tap text (or drag over an area). Nothing watches touches until then.
+    private fun arm() {
+        selecting = true
+        overlay.rect = null
+        // Start reading the whole screen right now, so the text is ready by the time you tap it
+        token++; preOcr = null; ocrWant = false; wantArea = null
+        val live = liveText()
+        if (live != null) { preOcr = live; preAt = System.currentTimeMillis(); quiet = false }
+        else { quiet = true; if (!ocrBusy) startOcr() }
+        applyMode()
+        overlay.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+        main.removeCallbacks(selectTimeout)
+        main.postDelayed(selectTimeout, 10000L)
+    }
+
+    private fun disarm() {
+        selecting = false
+        main.removeCallbacks(selectTimeout)
+        overlay.rect = null
+        applyMode()
+    }
+
+    private fun handleSelect(e: MotionEvent) {
+        when (e.action) {
+            MotionEvent.ACTION_DOWN -> { selX = e.rawX; selY = e.rawY; main.removeCallbacks(selectTimeout) }
+            MotionEvent.ACTION_MOVE -> {
+                if (Math.hypot((e.rawX - selX).toDouble(), (e.rawY - selY).toDouble()) > 40) {
+                    overlay.rect = RectF(minOf(selX, e.rawX), minOf(selY, e.rawY), maxOf(selX, e.rawX), maxOf(selY, e.rawY))
+                    overlay.invalidate()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val r = overlay.rect
+                val x = selX; val y = selY
+                disarm()
+                tts?.stop()
+                main.postDelayed({
+                    if (r != null) readRect(Rect(r.left.toInt(), r.top.toInt(), r.right.toInt(), r.bottom.toInt()))
+                    else readAt(x, y)
+                }, 80)
+            }
+            MotionEvent.ACTION_CANCEL -> disarm()
+        }
+    }
+
+    // ---------------- touch state ----------------
+    private var gsx = 0f; private var gsy = 0f; private var gex = 0f; private var gey = 0f; private var gt0 = 0L
+    private var holding = false
+    private var longReady = false
+    private var dragPass = false
+    private var gtMove = 0L
+    private var ax = 0f
+    private var ay = 0f
+    private var token = 0
+    private var preOcr: Text? = null
+    private var ocrBusy = false
+    private var ocrWant = false
+    private var wantX = 0f
+    private var wantY = 0f
+
+    private val holdRun = Runnable { onHoldFire() }
+    private val prefetchRun = Runnable { prefetch() }
+    private val longRun = Runnable {
+        longReady = true
+        overlay.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+    }
+
+    private fun holdMs() = prefs.getInt("hold_ms", 400).toLong()
+    private fun longMs() = prefs.getInt("long_ms", 1000).toLong()
+    private fun longOn() = prefs.getBoolean("long_press", true)
+
+    private fun armHold(x: Float, y: Float) {
+        ax = x; ay = y
+        longReady = false
+        main.removeCallbacks(holdRun)
+        main.removeCallbacks(longRun)
+        main.postDelayed(holdRun, holdMs())
+        if (longOn()) main.postDelayed(longRun, longMs())
+    }
+
+    private fun cancelTimers() {
+        main.removeCallbacks(holdRun)
+        main.removeCallbacks(longRun)
+        main.removeCallbacks(prefetchRun)
+    }
+
+    override fun onServiceConnected() {
+        initTts()
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        overlay = SelView(this)
+        overlay.setOnTouchListener { _, e ->
+            if (selecting) handleSelect(e) else handleAlwaysOn(e)
+            true
+        }
+        olp = WindowManager.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            TYPE_ACCESSIBILITY_OVERLAY,
+            FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_IN_SCREEN or FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT)
+        wm.addView(overlay, olp)
+
+        btn = TextView(this).apply {
+            textSize = 20f; gravity = Gravity.CENTER
+            setBackgroundColor(0xFF000000.toInt())
+        }
+        lp = WindowManager.LayoutParams(120, 120, TYPE_ACCESSIBILITY_OVERLAY,
+            FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or Gravity.START; x = 0; y = 400
+        }
+        var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false; var down = 0L
+        btn.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false; down = System.currentTimeMillis() }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - sx; val dy = e.rawY - sy
+                    if (Math.abs(dx) > 15 || Math.abs(dy) > 15) moved = true
+                    if (moved) { lp.x = ox + dx.toInt(); lp.y = oy + dy.toInt(); wm.updateViewLayout(btn, lp) }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) {
+                    if (System.currentTimeMillis() - down > 600) onLongPress() else onTap()
+                }
+            }
+            true
+        }
+        applyStyle()
+        wm.addView(btn, lp)
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        applyMode()
+    }
+
+    private fun handleAlwaysOn(e: MotionEvent) {
+            val hold = prefs.getBoolean("hold_mode", true)
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    gsx = e.rawX; gsy = e.rawY; gex = gsx; gey = gsy; gt0 = System.currentTimeMillis()
+                    holding = false; dragPass = false
+                    token++; preOcr = null; ocrWant = false
+                    if (hold) {
+                        armHold(e.rawX, e.rawY)
+                        main.removeCallbacks(prefetchRun)
+                        main.postDelayed(prefetchRun, (holdMs() - 300).coerceAtLeast(0L))
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    gex = e.rawX; gey = e.rawY
+                    if (hold && !dragPass && Math.hypot((e.rawX - ax).toDouble(), (e.rawY - ay).toDouble()) > 40) {
+                        if (!holding) cancelTimers()                                   // moved before the hold = swipe
+                        else if (longReady) { dragPass = true; gtMove = System.currentTimeMillis() }   // long press, then slide
+                        else armHold(e.rawX, e.rawY)                                   // exploring: read what is under the finger when it rests
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    gex = e.rawX; gey = e.rawY
+                    cancelTimers()
+                    if (hold && holding) onHoldRelease() else onGesture(!hold)
+                }
+                MotionEvent.ACTION_CANCEL -> cancelTimers()
+            }
+    }
+
+    // ---------------- gestures ----------------
+    private fun onGesture(read: Boolean) {
+        val moved = Math.hypot((gex - gsx).toDouble(), (gey - gsy).toDouble()) > 30
+        val dur = (System.currentTimeMillis() - gt0).coerceIn(20L, 3000L)
+        val sx = gsx; val sy = gsy; val ex = gex; val ey = gey
+        if (moved) {
+            replay(sx, sy, ex, ey, (dur / prefs.getInt("swipe_speed", 3)).coerceAtLeast(30L))
+            return
+        }
+        tts?.stop()
+        if (read) readAt(sx, sy)            // reading never waits for the tap
+        replay(sx, sy, sx, sy, dur)
+    }
+
+    private fun onHoldFire() {
+        holding = true
+        tts?.stop()
+        overlay.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+        readAt(ax, ay)
+    }
+
+    private fun onHoldRelease() {
+        if (!longOn() || !longReady) return
+        if (dragPass) replayLong(ax, ay, gex, gey, System.currentTimeMillis() - gtMove)
+        else replayLong(ax, ay, ax, ay, 0L)
+    }
+
+    // Send a touch to the app underneath: free the overlay first, then inject the gesture
+    private fun freeOverlay() {
+        olp.flags = olp.flags or FLAG_NOT_TOUCHABLE
+        wm.updateViewLayout(overlay, olp)
+    }
+
+    private fun restoreOverlay() {
+        olp.flags = olp.flags and FLAG_NOT_TOUCHABLE.inv()
+        if (overlay.isAttachedToWindow) wm.updateViewLayout(overlay, olp)
+    }
+
+    private fun replay(sx: Float, sy: Float, ex: Float, ey: Float, dur: Long) {
+        freeOverlay()
+        main.postDelayed({
+            val path = Path().apply { moveTo(sx, sy); if (sx != ex || sy != ey) lineTo(ex, ey) }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0, dur)).build()
+            val ok = dispatchGesture(g, object : GestureResultCallback() {
+                override fun onCompleted(d: GestureDescription?) { restoreOverlay() }
+                override fun onCancelled(d: GestureDescription?) { restoreOverlay() }
+            }, null)
+            if (!ok) restoreOverlay()
+        }, dispatchDelay)
+    }
+
+    // Long press in the app (hold, then optionally slide, then release)
+    private fun replayLong(sx: Float, sy: Float, ex: Float, ey: Float, slideMs: Long) {
+        freeOverlay()
+        main.postDelayed({
+            val p0 = Path().apply { moveTo(sx, sy) }
+            val a = GestureDescription.StrokeDescription(p0, 0, longReplayMs, true)
+            val ok = dispatchGesture(GestureDescription.Builder().addStroke(a).build(), object : GestureResultCallback() {
+                override fun onCompleted(d: GestureDescription?) {
+                    val p1 = Path().apply { moveTo(sx, sy); if (sx != ex || sy != ey) lineTo(ex, ey) }
+                    val b = a.continueStroke(p1, 0, slideMs.coerceIn(20L, 600L), false)
+                    val ok2 = dispatchGesture(GestureDescription.Builder().addStroke(b).build(), object : GestureResultCallback() {
+                        override fun onCompleted(d2: GestureDescription?) { restoreOverlay() }
+                        override fun onCancelled(d2: GestureDescription?) { restoreOverlay() }
+                    }, null)
+                    if (!ok2) restoreOverlay()
+                }
+                override fun onCancelled(d: GestureDescription?) { restoreOverlay() }
+            }, null)
+            if (!ok) restoreOverlay()
+        }, dispatchDelay)
+    }
+
+    // ---------------- floating button ----------------
+    private fun onTap() {
+        if (tts?.isSpeaking == true) { tts?.stop(); return }
+        if (alwaysOn) return                     // always-on: the button only stops reading
+        if (selecting) disarm() else arm()
+    }
+
+    private fun onLongPress() {
+        if (alwaysOn) {
+            paused = !paused
+            tts?.stop()
+            applyMode()
+            toast(if (paused) "Paused" else "Tap-to-read resumed")
+        } else readWhole()
+    }
+
+    private fun readWhole() {
+        Thread {
+            val m = if (prefs.getBoolean("use_meta", true)) allText() else null
+            main.post {
+                if (m != null) speak(m)
+                else { btn.visibility = View.INVISIBLE; main.postDelayed({ captureAll() }, 200) }
+            }
+        }.start()
+    }
+
+    // ---------------- reading ----------------
+    // 1) the text data apps provide (instant)  2) OCR on a screenshot (games, images)
+    private fun readAt(x: Float, y: Float) {
+        Thread {
+            val m = if (prefs.getBoolean("use_meta", true)) nodeTextAt(x.toInt(), y.toInt()) else null
+            main.post { if (m != null) speak(m) else ocrRead(x, y) }
+        }.start()
+    }
+
+    private fun ocrRead(x: Float, y: Float) {
+        val t = readyOcr()
+        if (t != null) { speakPick(t, x, y); return }
+        wantX = x; wantY = y; ocrWant = true
+        if (!ocrBusy) startOcr()
+    }
+
+    private fun speakPick(t: Text, x: Float, y: Float) {
+        val s = pick(t, x, y)
+        if (s.isNullOrBlank()) toast("No text found there") else speak(s)
+    }
+
+    // Started shortly before the hold time ends, so the result is ready when the hold fires
+    private fun prefetch() {
+        if (ocrBusy || preOcr != null) return
+        val x = ax; val y = ay
+        Thread {
+            val m = if (prefs.getBoolean("use_meta", true)) nodeTextAt(x.toInt(), y.toInt()) else null
+            if (m == null) main.post { if (!ocrBusy && preOcr == null) startOcr() }
+        }.start()
+    }
+
+    private fun shot(done: (Bitmap?) -> Unit) {
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(r: ScreenshotResult) {
+                val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                val bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                r.hardwareBuffer.close()
+                done(bmp)
+            }
+            override fun onFailure(code: Int) { done(null) }
+        })
+    }
+
+    private fun startOcr() {
+        ocrBusy = true
+        val tk = token
+        shot { bmp ->
+            quiet = false
+            applyMode()
+            if (bmp == null) {
+                ocrBusy = false
+                if (ocrWant || wantArea != null) { ocrWant = false; wantArea = null; toast("Could not read the screen") }
+            } else {
+                ocr.process(InputImage.fromBitmap(bmp, 0))
+                    .addOnSuccessListener { t ->
+                        ocrBusy = false
+                        if (tk == token) {
+                            preOcr = t
+                            preAt = System.currentTimeMillis()
+                            if (ocrWant) { ocrWant = false; speakPick(t, wantX, wantY) }
+                            val wa = wantArea
+                            if (wa != null) { wantArea = null; speakRect(t, wa) }
+                        }
+                    }
+                    .addOnFailureListener { ocrBusy = false; toast("OCR error") }
+            }
+        }
+    }
+
+    private fun captureAll() {
+        shot { bmp ->
+            applyMode()
+            if (bmp != null) {
+                ocr.process(InputImage.fromBitmap(bmp, 0))
+                    .addOnSuccessListener { t -> if (t.text.isBlank()) toast("No text found") else speak(t.text) }
+                    .addOnFailureListener { toast("OCR error") }
+            }
+        }
+    }
+
+    // Text block nearest to the touch (within the search distance)
+    private fun pick(t: Text, x: Float, y: Float): String? {
+        var best: String? = null
+        var bd = Float.MAX_VALUE
+        for (b in t.textBlocks) {
+            if (b.text.none { it.isLetterOrDigit() }) continue
+            val r = b.boundingBox ?: continue
+            val dx = maxOf(r.left - x, 0f, x - r.right)
+            val dy = maxOf(r.top - y, 0f, y - r.bottom)
+            val d = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (d < bd) { bd = d; best = b.text }
+        }
+        return if (bd <= prefs.getInt("radius", 120).toFloat()) best else null
+    }
+
+    // Text data from the app's own accessibility info (what other screen readers use)
+    private fun nodeTextAt(x: Int, y: Int): String? {
+        val root = rootInActiveWindow ?: return null
+        var best: String? = null
+        var bestArea = Long.MAX_VALUE
+        val r = Rect()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 60 || !n.isVisibleToUser) return
+            n.getBoundsInScreen(r)
+            if (r.contains(x, y)) {
+                val t = (n.text?.toString() ?: "").ifBlank { n.contentDescription?.toString() ?: "" }
+                if (t.isNotBlank()) {
+                    val area = r.width().toLong() * r.height().toLong()
+                    if (area < bestArea) { bestArea = area; best = t }
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return best
+    }
+
+    private fun collectText(accept: (Rect) -> Boolean): String? {
+        val root = rootInActiveWindow ?: return null
+        val items = ArrayList<Triple<Int, Int, String>>()
+        val r = Rect()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 60 || !n.isVisibleToUser) return
+            val t = (n.text?.toString() ?: "").ifBlank { n.contentDescription?.toString() ?: "" }
+            if (t.isNotBlank()) { n.getBoundsInScreen(r); if (accept(r)) items.add(Triple(r.top, r.left, t)) }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        if (items.isEmpty()) return null
+        items.sortWith(compareBy<Triple<Int, Int, String>>({ it.first / 40 }, { it.second }))
+        return items.map { it.third }.distinct().joinToString(". ")
+    }
+
+    private fun allText(): String? = collectText { true }
+
+    // Read everything inside a dragged area
+    private fun readRect(area: Rect) {
+        Thread {
+            val m = if (prefs.getBoolean("use_meta", true)) collectText { area.contains(it.centerX(), it.centerY()) } else null
+            main.post { if (m != null) speak(m) else ocrRect(area) }
+        }.start()
+    }
+
+    private fun ocrRect(area: Rect) {
+        val t = readyOcr()
+        if (t != null) { speakRect(t, area); return }
+        wantArea = area
+        if (!ocrBusy) startOcr()
+    }
+
+    private fun speakRect(t: Text, area: Rect) {
+        val lines = ArrayList<Pair<Rect, String>>()
+        for (b in t.textBlocks) {
+            for (l in b.lines) {
+                val bb = l.boundingBox ?: continue
+                if (area.contains(bb.centerX(), bb.centerY())) lines.add(Pair(bb, l.text))
+            }
+        }
+        if (lines.isEmpty()) { toast("No text found there"); return }
+        lines.sortWith(compareBy<Pair<Rect, String>>({ it.first.top / 30 }, { it.first.left }))
+        speak(lines.joinToString(" ") { it.second })
+    }
+
+    // Result of the optional live capture, if the screen has not changed since
+    private fun liveText(): Text? = if (LiveOcr.running && !LiveOcr.dirty) LiveOcr.text else null
+
+    // A recent OCR result we can use right away (live capture, or the one started when you armed/held)
+    private fun readyOcr(): Text? {
+        val live = liveText()
+        if (live != null) return live
+        return if (System.currentTimeMillis() - preAt < 4000L) preOcr else null
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onInterrupt() { tts?.stop() }
+    override fun onDestroy() {
+        if (::btn.isInitialized) wm.removeView(btn)
+        if (::overlay.isInitialized) wm.removeView(overlay)
+        tts?.shutdown(); super.onDestroy()
+    }
+}

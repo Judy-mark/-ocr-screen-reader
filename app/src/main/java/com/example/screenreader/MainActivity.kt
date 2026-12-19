@@ -1,0 +1,441 @@
+package com.example.screenreader
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.IntentFilter
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.media.projection.MediaProjectionManager
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import org.json.JSONObject
+
+class MainActivity : Activity() {
+    private lateinit var prefs: SharedPreferences
+    private var gaming = true
+    private var bg = 0
+    private var cardBg = 0
+    private var accent = 0
+    private var edge = 0
+    private var tx = 0
+    private var sub = 0
+    private var step = -1                 // -1 = settings screen, 0..4 = intro steps
+    private var statusView: TextView? = null
+    private val lastStep = 4
+    private val good = 0xFF00E676.toInt()
+    private val bad = 0xFFFF5252.toInt()
+    private val fixedKeySha = "859b68d40513f8121239a137e4970353dd9a630063bc5302c1abcbf65bc73b94"
+    private val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
+    private val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        prefs = getSharedPreferences("sr", Context.MODE_PRIVATE)
+        gaming = prefs.getBoolean("dark", true)
+        if (gaming) {
+            bg = 0xFF0A0A10.toInt(); cardBg = 0xFF16161F.toInt(); accent = 0xFFE5173F.toInt()
+            edge = 0xFF5A0F1E.toInt(); tx = 0xFFF4F4F8.toInt(); sub = 0xFF9C9CB0.toInt()
+        } else {
+            bg = 0xFFF6F6F8.toInt(); cardBg = 0xFFFFFFFF.toInt(); accent = 0xFFD50F2F.toInt()
+            edge = 0xFFE0E0E6.toInt(); tx = 0xFF111118.toInt(); sub = 0xFF55556A.toInt()
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        }
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+        if (prefs.getBoolean("onboarded", false)) {
+            showSettings()
+            maybeShowWhatsNew()
+            autoCheck()
+        } else showStep(0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (step >= 0) showStep(step) else statusView?.let { refreshStatus(it) }
+    }
+
+    // ---------- helpers ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun serviceOn(): Boolean {
+        val c = ComponentName(this, ReaderService::class.java)
+        val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return s.split(':').any { it.equals(c.flattenToString(), true) || it.equals(c.flattenToShortString(), true) }
+    }
+    private fun keyIsPermanent(): Boolean {
+        return try {
+            val pi = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val sig = pi.signingInfo?.apkContentsSigners?.firstOrNull()
+            if (sig == null) false
+            else MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                .joinToString("") { "%02x".format(it) } == fixedKeySha
+        } catch (e: Exception) { false }
+    }
+
+    private fun refreshStatus(tv: TextView) {
+        val on = serviceOn()
+        tv.text = if (on) "Accessibility service: ✅ Enabled" else "Accessibility service: ❌ Not enabled yet"
+        tv.setTextColor(if (on) good else bad)
+    }
+
+    private fun rounded(color: Int, stroke: Int, radius: Int, sw: Int) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat(); setStroke(dp(sw), stroke)
+    }
+
+    private fun text(t: String, size: Float = 16f, bold: Boolean = false, color: Int = tx) = TextView(this).apply {
+        text = t; setTextColor(color); textSize = size; setPadding(0, dp(10), 0, 0)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    private fun title(t: String) = text(t.uppercase(), 24f, true, accent).apply { letterSpacing = 0.06f }
+
+    private fun button(t: String, f: () -> Unit) = Button(this).apply {
+        text = t; setTextColor(0xFFFFFFFF.toInt()); textSize = 14f; setTypeface(typeface, Typeface.BOLD)
+        val n = rounded(accent, 0xFFFF6B81.toInt(), 14, 2)
+        val p = rounded(0xFF9E0F2A.toInt(), 0xFFFF6B81.toInt(), 14, 2)
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), p)
+            addState(intArrayOf(), n)
+        }
+        setOnClickListener { f() }
+        layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12) }
+    }
+
+    private fun newCard(root: LinearLayout): LinearLayout {
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cardBg, edge, 14, 1)
+            setPadding(dp(16), dp(6), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(14) }
+        }
+        root.addView(c)
+        return c
+    }
+
+    private fun header(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        addView(ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.logo)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = "OCR SCREEN READER"; setTextColor(tx); textSize = 20f
+            setTypeface(typeface, Typeface.BOLD); letterSpacing = 0.06f; setPadding(dp(14), 0, 0, 0)
+        })
+    }
+
+    private fun page(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(40), dp(20), dp(32))
+    }
+    private fun screen(root: LinearLayout) = setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(root) })
+
+    private fun openAccessibility() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    private fun openAppInfo() = startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+    private fun openTts() {
+        try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+        catch (e: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+    }
+
+    // ---------- intro ----------
+    private fun body(root: LinearLayout, t: String, size: Float = 16f) {
+        newCard(root).addView(text(t, size))
+    }
+
+    private fun showStep(i: Int) {
+        step = i
+        statusView = null
+        val root = page()
+        if (i == 0) {
+            root.addView(ImageView(this).apply {
+                setImageResource(R.drawable.logo)
+                layoutParams = LinearLayout.LayoutParams(dp(120), dp(120)).apply { gravity = Gravity.CENTER_HORIZONTAL }
+            })
+        }
+        root.addView(text("STEP ${i + 1} OF ${lastStep + 1}", 12f, true, sub))
+        when (i) {
+            0 -> {
+                root.addView(title("Welcome to OCR Screen Reader!"))
+                body(root, "OCR Screen Reader reads text aloud from anywhere on your Android screen, even in games and images that other screen readers skip.\n\nIt finds the text using on-device Optical Character Recognition (OCR) and speaks it with your phone's own Text-to-speech voice. The app uses the internet only to check for new versions. What is on your screen never leaves your phone.\n\nNote: some apps (such as banking apps and a few games) block screenshots, so nothing can be read there. Requires Android 11 or newer.")
+            }
+            1 -> {
+                root.addView(title("How It Works"))
+                body(root, "• Select to speak: tap the small speaker button, then tap the text you want to hear, or drag over an area. Only that text is read. Nothing watches your touches until you tap the button, so your game is not slowed down.\n\n• Whole screen: long press the speaker button to read everything on the screen.\n\n• Stop: tap the button while it is reading.\n\n• You can drag the button anywhere. Its size and opacity can be changed in settings.\n\n• Advanced (in settings): always-on hold to read, where you rest a finger on text to read it, and keep holding longer for a real long press in the app.")
+            }
+            2 -> {
+                root.addView(title("Accessibility Permission"))
+                body(root, "OCR Screen Reader needs the Accessibility Service permission. It uses it only to:\n\n• take a screenshot when you hold your finger on the screen,\n• read the on-screen text data your apps provide (the same information screen readers use),\n• recognize the text in a screenshot when no text data is available, and\n• pass your taps and swipes through to the app underneath.\n\nScreenshots are processed on your phone, never saved or sent anywhere, and no personal data is collected. You can turn the service off any time in Android settings.")
+                val st = text("", 17f, true)
+                refreshStatus(st)
+                newCard(root).addView(st)
+                root.addView(button("Open Accessibility settings") { openAccessibility() })
+                body(root, "Find “OCR Screen Reader” in the list, turn it on, and tap Allow.\n\nIf the switch is greyed out or Android says “Restricted setting”, open App info, tap ⋮ (top right), choose “Allow restricted settings”, then try again.", 14f)
+                root.addView(button("Open App info") { openAppInfo() })
+            }
+            3 -> {
+                root.addView(title("Voice and Speech Settings"))
+                body(root, "OCR Screen Reader uses your phone's default Text-to-speech engine to speak the recognized text. Change the engine, voice and language in Android's Text-to-speech settings and the app follows them. You can also adjust speech speed in this app's settings.")
+                root.addView(button("Text-to-speech settings") { openTts() })
+            }
+            else -> {
+                root.addView(title("You're All Set!"))
+                body(root, "Tap Finish to complete the introduction. Then open your game or app, tap the speaker button, and tap or drag over the text you want to hear.\n\nYou can change the button size, opacity, hold time, speech speed and theme on the next screen, and replay this intro anytime with “Show intro again”.\n\nThank you for choosing OCR Screen Reader!")
+                val st = text("", 15f, true)
+                refreshStatus(st)
+                root.addView(st)
+            }
+        }
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(16), 0, 0) }
+        val w = LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(8) }
+        if (i > 0) nav.addView(button("Back") { showStep(i - 1) }, w)
+        nav.addView(button(if (i == lastStep) "Finish" else "Next") {
+            if (i == lastStep) finishIntro(true) else showStep(i + 1)
+        }, w)
+        root.addView(nav)
+        if (i < lastStep) root.addView(button("Skip intro") { finishIntro(false) })
+        screen(root)
+    }
+
+    private fun finishIntro(enableReading: Boolean) {
+        val e = prefs.edit().putBoolean("onboarded", true).putInt("seen_code", localCode())
+        e.apply()
+        showSettings()
+    }
+
+    // ---------- settings ----------
+    private fun toggle(root: LinearLayout, t: String, key: String, def: Boolean, desc: String = "", onChange: ((Boolean) -> Unit)? = null) {
+        val c = newCard(root)
+        c.addView(Switch(this).apply {
+            text = t; setTextColor(tx); textSize = 17f; setPadding(0, dp(10), 0, dp(4))
+            isChecked = prefs.getBoolean(key, def)
+            val on = intArrayOf(android.R.attr.state_checked)
+            thumbTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf(accent, 0xFF8A8A9A.toInt()))
+            trackTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf((accent and 0xFFFFFF) or 0x66000000, 0x55888899))
+            setOnCheckedChangeListener { _, v ->
+                prefs.edit().putBoolean(key, v).apply()
+                if (key == "dark") recreate()
+                onChange?.invoke(v)
+            }
+        })
+        if (desc.isNotEmpty()) c.addView(text(desc, 13f, false, sub))
+    }
+
+    private fun slider(root: LinearLayout, t: String, key: String, lo: Int, hi: Int, def: Int, fmt: (Int) -> String) {
+        val c = newCard(root)
+        val v0 = prefs.getInt(key, def)
+        val tv = text("$t: ${fmt(v0)}", 15f, true)
+        val sb = SeekBar(this).apply {
+            max = hi; min = lo; progress = v0
+            progressTintList = ColorStateList.valueOf(accent)
+            thumbTintList = ColorStateList.valueOf(accent)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                    tv.text = "$t: ${fmt(p)}"
+                    if (u) prefs.edit().putInt(key, p).apply()
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        c.addView(tv); c.addView(sb)
+    }
+
+    private fun showSettings() {
+        step = -1
+        val root = page()
+        root.addView(header())
+        val c = newCard(root)
+        val st = text("", 16f, true)
+        refreshStatus(st)
+        statusView = st
+        c.addView(st)
+        val eng = Settings.Secure.getString(contentResolver, "tts_default_synth") ?: "default"
+        c.addView(text("Text-to-speech engine in use: $eng", 13f, false, sub))
+        c.addView(text(if (keyIsPermanent()) "Updates: ✅ permanent key (new versions install over this one)" else "Updates: ⚠️ temporary key (the next update needs an uninstall first)", 13f, false, sub))
+        c.addView(text("Version ${versionLabel()}", 13f, false, sub))
+        if (prefs.getBoolean("live_capture", false) && !LiveOcr.running) c.addView(text("Live capture is not running. Turn it off and on again in the settings below.", 13f, false, bad))
+        if (!serviceOn()) c.addView(text("The service is off. Android switches it off after some updates. Tap “Enable OCR Screen Reader in Accessibility” below and turn it on again.", 13f, false, bad))
+        root.addView(button("Enable OCR Screen Reader in Accessibility") { openAccessibility() })
+        root.addView(button("Text-to-speech settings (engine/voice)") { openTts() })
+        newCard(root).apply {
+            addView(text("Select to speak", 17f, true, accent))
+            addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere).\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the button to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
+        }
+        toggle(root, "Always-on hold to read (advanced)", "always_on", false,
+            "Off by default. When on, the app watches every touch so you can rest a finger on text to read it. This can delay taps and swipes in games, so normally use the speaker button instead. With it on, the button only stops reading (long press = pause).")
+        toggle(root, "Hold to read", "hold_mode", true,
+            "Always-on mode only. On: rest your finger on text without moving and it is read (the phone vibrates). The app does not get that touch, so nothing is pressed. A quick tap or a swipe works normally in the app. After a hold, slide to other text and rest again to read it. Off: every tap reads and also presses (the tap is never delayed).")
+        slider(root, "Hold time", "hold_ms", 300, 1500, 400) { "$it ms" }
+        toggle(root, "Long press in apps", "long_press", true,
+            "Keep your finger on the screen longer than the long press time. The phone vibrates again, and when you lift your finger the app gets a real long press (for example Facebook reactions). You can slide to a reaction before lifting.")
+        slider(root, "Long press time", "long_ms", 600, 3000, 1000) { "$it ms" }
+        toggle(root, "Live capture (faster, uses more battery)", "live_capture", false,
+            "Keeps reading the screen in the background so the text is ready when you tap. Android asks for screen-capture permission and shows a notification while it is on. Off by default.") { on ->
+            if (on) {
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                startActivityForResult(mpm.createScreenCaptureIntent(), 77)
+            } else stopService(Intent(this, CaptureService::class.java))
+        }
+        toggle(root, "Use screen text data (faster)", "use_meta", true,
+            "Reads the text apps provide to screen readers, like Select to Speak does. It starts instantly. Games and images do not provide it, so those still use OCR on a screenshot.")
+        slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
+        root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
+        slider(root, "Button opacity", "opacity", 20, 100, 67) { "$it%" }
+        slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
+        slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
+        slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
+        toggle(root, "Gaming theme (dark)", "dark", true, "Off = light theme.")
+        toggle(root, "Check for updates automatically", "auto_update", true,
+            "When you open the app, it checks once in a while for a new version and shows what is new. Only the version number is requested.")
+        root.addView(button("Check for updates") { checkUpdate(true) })
+        root.addView(button("What's new") { showWhatsNew() })
+        root.addView(button("Show intro again") { showStep(0) })
+        screen(root)
+    }
+
+    // ---------- updates ----------
+    private val repo = "Judy-mark/ocr-screen-reader"
+    private var dlReceiver: BroadcastReceiver? = null
+
+    private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+    private fun localCode(): Int = packageManager.getPackageInfo(packageName, 0).longVersionCode.toInt()
+    private fun versionLabel(): String {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        return "${pi.versionName} (build ${pi.longVersionCode - 100})"
+    }
+    private fun notes(): String = try {
+        resources.openRawResource(R.raw.whats_new).bufferedReader().use { it.readText() }
+    } catch (e: Exception) { "" }
+
+    private fun dialogBuilder() = AlertDialog.Builder(this,
+        if (gaming) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
+
+    private fun bigText(t: String): View = ScrollView(this).apply {
+        addView(TextView(this@MainActivity).apply {
+            text = t; textSize = 17f; setPadding(dp(20), dp(12), dp(20), dp(12))
+            setTextColor(if (gaming) 0xFFF4F4F8.toInt() else 0xFF111118.toInt())
+        })
+    }
+
+    private fun showWhatsNew() {
+        if (isFinishing || isDestroyed) return
+        dialogBuilder().setTitle("What's new").setView(bigText(notes())).setPositiveButton("OK", null).show()
+    }
+
+    private fun maybeShowWhatsNew() {
+        val code = localCode()
+        if (prefs.getInt("seen_code", 0) != code) {
+            prefs.edit().putInt("seen_code", code).apply()
+            showWhatsNew()
+        }
+    }
+
+    private fun autoCheck() {
+        val now = System.currentTimeMillis()
+        if (prefs.getBoolean("auto_update", true) && now - prefs.getLong("last_check", 0L) > 6 * 3600 * 1000L) {
+            prefs.edit().putLong("last_check", now).apply()
+            checkUpdate(false)
+        }
+    }
+
+    private fun checkUpdate(manual: Boolean) {
+        if (manual) toast("Checking for updates…")
+        Thread {
+            try {
+                val c = URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection
+                c.connectTimeout = 8000; c.readTimeout = 8000
+                c.setRequestProperty("Accept", "application/vnd.github+json")
+                if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
+                val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                val n = j.getString("tag_name").substringAfterLast('-').toIntOrNull() ?: throw Exception("bad tag")
+                val remote = n + 100
+                val body = j.optString("body", "")
+                var url: String? = null
+                val assets = j.getJSONArray("assets")
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    if (a.getString("name").endsWith(".apk")) url = a.getString("browser_download_url")
+                }
+                val local = localCode()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val u = url
+                    if (remote > local && u != null) showUpdate("New version: build $n (you have build ${local - 100})", body, u)
+                    else if (manual) toast("You have the latest version.")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { if (manual) toast("Could not check for updates. Check your internet and try again.") }
+            }
+        }.start()
+    }
+
+    private fun showUpdate(label: String, body: String, url: String) {
+        dialogBuilder()
+            .setTitle("Update available")
+            .setView(bigText("$label\n\nWhat's new:\n$body\n\nTap Update now. When Android asks, allow installs from OCR Screen Reader, then tap Install."))
+            .setPositiveButton("Update now") { _, _ -> download(url) }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun download(url: String) {
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val req = DownloadManager.Request(Uri.parse(url))
+            .setTitle("OCR Screen Reader update")
+            .setMimeType("application/vnd.android.package-archive")
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, "update.apk")
+        val id = dm.enqueue(req)
+        toast("Downloading the update…")
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) {
+                if (i?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) != id) return
+                try { unregisterReceiver(this) } catch (e: Exception) {}
+                dlReceiver = null
+                val uri = dm.getUriForDownloadedFile(id)
+                if (uri == null) { toast("Download failed. Please try again."); return }
+                startActivity(Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+        dlReceiver = r
+        val f = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, Context.RECEIVER_EXPORTED) else registerReceiver(r, f)
+    }
+
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        if (req == 77) {
+            if (res == RESULT_OK && data != null) {
+                startForegroundService(Intent(this, CaptureService::class.java).putExtra("code", res).putExtra("data", data))
+            } else {
+                prefs.edit().putBoolean("live_capture", false).apply()
+                toast("Live capture was not allowed.")
+                showSettings()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        try { dlReceiver?.let { unregisterReceiver(it) } } catch (e: Exception) {}
+        super.onDestroy()
+    }
+}
