@@ -39,6 +39,7 @@ class MainActivity : Activity() {
     private var sub = 0
     private var step = -1                 // -1 = settings screen, 0..4 = intro steps
     private var statusView: TextView? = null
+    private var mainSwitch: Switch? = null
     private val lastStep = 4
     private val good = 0xFF00E676.toInt()
     private val bad = 0xFFFF5252.toInt()
@@ -69,7 +70,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (step >= 0) showStep(step) else statusView?.let { refreshStatus(it) }
+        if (step >= 0) showStep(step) else { statusView?.let { refreshStatus(it) }; mainSwitch?.isChecked = serviceOn() }
     }
 
     // ---------- helpers ----------
@@ -148,6 +149,17 @@ class MainActivity : Activity() {
     private fun screen(root: LinearLayout) = setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(root) })
 
     private fun openAccessibility() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    private fun openAutostart() {
+        val tries = listOf(
+            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")))
+        for (i in tries) { try { startActivity(i); return } catch (e: Exception) {} }
+        openAppInfo()
+    }
+    private fun openBattery() {
+        try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (e: Exception) { openAppInfo() }
+    }
     private fun openAppInfo() = startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     private fun openTts() {
         try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
@@ -162,6 +174,7 @@ class MainActivity : Activity() {
     private fun showStep(i: Int) {
         step = i
         statusView = null
+        mainSwitch = null
         val root = page()
         if (i == 0) {
             root.addView(ImageView(this).apply {
@@ -261,6 +274,19 @@ class MainActivity : Activity() {
         step = -1
         val root = page()
         root.addView(header())
+        // Main on/off switch, like other accessibility apps. Android only lets the user change it in Accessibility settings.
+        val mc = newCard(root)
+        val sw = Switch(this).apply {
+            text = "Use OCR Screen Reader"; setTextColor(tx); textSize = 18f; setPadding(0, dp(10), 0, dp(4))
+            isChecked = serviceOn()
+            val on = intArrayOf(android.R.attr.state_checked)
+            thumbTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf(accent, 0xFF8A8A9A.toInt()))
+            trackTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf((accent and 0xFFFFFF) or 0x66000000, 0x55888899))
+            setOnClickListener { isChecked = serviceOn(); openAccessibility() }
+        }
+        mainSwitch = sw
+        mc.addView(sw)
+        mc.addView(text("Tap to turn the service on or off in Android Accessibility settings. If it says “This service is malfunctioning” there, turn it off and on again.", 13f, false, sub))
         val c = newCard(root)
         val st = text("", 16f, true)
         refreshStatus(st)
@@ -274,6 +300,12 @@ class MainActivity : Activity() {
         if (!serviceOn()) c.addView(text("The service is off. Android switches it off after some updates. Tap “Enable OCR Screen Reader in Accessibility” below and turn it on again.", 13f, false, bad))
         root.addView(button("Enable OCR Screen Reader in Accessibility") { openAccessibility() })
         root.addView(button("Text-to-speech settings (engine/voice)") { openTts() })
+        newCard(root).apply {
+            addView(text("Keep it running", 17f, true, accent))
+            addView(text("Some phones (Xiaomi, Oppo, Vivo, Samsung) stop the service when you close the app from recent apps, then Android shows “malfunctioning”. To prevent that:\n• Allow Autostart for this app.\n• Set Battery saver to “No restrictions”.\n• Lock the app in recent apps (pull down or long press its card, then tap the lock).", 14f))
+        }
+        root.addView(button("Autostart / background settings") { openAutostart() })
+        root.addView(button("Battery settings") { openBattery() })
         newCard(root).apply {
             addView(text("Select to speak", 17f, true, accent))
             addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the floating button, or double-press the navigation bar button, to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))

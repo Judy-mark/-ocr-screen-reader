@@ -1,3 +1,4 @@
+• Main "Use OCR Screen Reader" switch at the top of Settings, and a "Keep it running" section (Autostart and battery shortcuts) to stop the service being killed when you close the app.
 • Select to speak now shows a yellow outline around the whole screen instead of a red tint, and speech uses the Accessibility volume.
 • New "Read images (OCR)" switch in Settings. Off: only the text data apps provide is read. On: text is read by OCR on a screenshot, so games and images work.
 • Navigation bar button: start Select to speak from the accessibility button in the navigation bar, like Google's Select to Speak. Press once to select, double-press to read the whole screen. You can now hide the floating button in Settings.
