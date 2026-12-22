@@ -43,7 +43,7 @@ class ReaderService : AccessibilityService() {
     private lateinit var overlay: SelView
     private lateinit var lp: WindowManager.LayoutParams
     private lateinit var olp: WindowManager.LayoutParams
-    private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val ocr by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
     private val main = Handler(Looper.getMainLooper())
     private val dispatchDelay = 20L          // ms between freeing the touch and sending it to the app
     private val longReplayMs = 600L          // length of the long press sent to the app
@@ -164,7 +164,8 @@ class ReaderService : AccessibilityService() {
         token++; preOcr = null; ocrWant = false; wantArea = null
         cache = null                 // never answer from an older screen (e.g. before Control Center opened)
         refreshCache()
-        if (readImages) {
+        quiet = false
+        if (inGame && readImages) {
             val live = liveText()
             if (live != null) { preOcr = live; preAt = System.currentTimeMillis(); quiet = false }
             else { quiet = true; if (!ocrBusy) startOcr() }
@@ -470,8 +471,7 @@ class ReaderService : AccessibilityService() {
                 ?: if (ocrOn) null else batteryAt(x, y)
             main.post {
                 if (m != null) speak(m)
-                else if (!ocrOn) noText("No text found there")
-                else ocrRead(x, y)
+                else ocrRead(x, y)          // the app gave no text here: try OCR before beeping
             }
         }.start()
     }
@@ -782,7 +782,6 @@ class ReaderService : AccessibilityService() {
                 ?: itemAt(items, area.centerX(), area.centerY())
             main.post {
                 if (m != null) speak(m)
-                else if (!ocrOn) noText("No text found there")
                 else ocrRect(area)
             }
         }.start()
