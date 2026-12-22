@@ -1,3 +1,5 @@
+• On-screen cursor for keyboard (Ctrl+Alt+Space) and gamepad (Select+X), with a speed setting.
+• Keyboard: Ctrl+Alt+Space works like the accessibility button, Ctrl+Alt+F reads what the mouse points at (Android 16, test feature).
 • YouTube: the hidden video timer is no longer read.
 • Uses less battery and memory: OCR is loaded and run only when needed.
 • When an app gives no text where you tap or drag, OCR now tries to read it.

@@ -133,6 +133,7 @@ class ReaderService : AccessibilityService() {
     private inner class SelView(ctx: Context) : View(ctx) {
         var tint = false
         var rect: RectF? = null
+        var cursor: android.graphics.PointF? = null
         private val d = ctx.resources.displayMetrics.density
         private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFD600.toInt(); style = Paint.Style.STROKE; strokeWidth = 8f * d }
         private val box = Paint().apply { color = 0xFFFFD600.toInt(); style = Paint.Style.STROKE; strokeWidth = 6f }
@@ -143,6 +144,12 @@ class ReaderService : AccessibilityService() {
                 c.drawRoundRect(h, h, width - h, height - h, 28f * d, 28f * d, border)
             }
             rect?.let { c.drawRect(it, boxFill); c.drawRect(it, box) }
+            cursor?.let {
+                val at = IntArray(2); getLocationOnScreen(at)
+                c.drawCircle(it.x - at[0], it.y - at[1], 12f * d, boxFill)
+                c.drawCircle(it.x - at[0], it.y - at[1], 12f * d, box)
+                c.drawCircle(it.x - at[0], it.y - at[1], 2f * d, box)
+            }
         }
     }
 
@@ -178,6 +185,7 @@ class ReaderService : AccessibilityService() {
 
     private fun disarm() {
         selecting = false
+        endCursor()
         main.removeCallbacks(selectTimeout)
         overlay.rect = null
         applyMode()
@@ -936,6 +944,15 @@ class ReaderService : AccessibilityService() {
     // While it is speaking, the volume keys change the speech (accessibility) volume
     override fun onKeyEvent(e: KeyEvent): Boolean {
         val k = e.keyCode
+        // keyboard shortcuts: Ctrl+Alt+Space = same as the accessibility button, Ctrl+Alt+F = mouse reading
+        if (e.isCtrlPressed && e.isAltPressed && (k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_F)) {
+            if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
+                if (k == KeyEvent.KEYCODE_F) setMouseReading(!mouseReading)
+                else if (selecting) disarm() else startCursor()
+            }
+            return true
+        }
+        if (cursorKey(e) || padShortcut(e)) return true
         // remember typing on a real (physical) keyboard
         if (e.device?.isVirtual == false && (e.isPrintingKey || k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_DEL))
             lastHardKey = System.currentTimeMillis()
@@ -957,6 +974,147 @@ class ReaderService : AccessibilityService() {
     }
 
     private var lastHardKey = 0L
+
+    // ---------- on-screen cursor for keyboard and gamepad ----------
+    private var padMode = false
+    private var selectHeld = false
+    private var stickX = 0f
+    private var stickY = 0f
+
+    private fun startCursor() {
+        if (!selecting) arm()
+        padMode = true
+        val d = resources.displayMetrics
+        overlay.cursor = android.graphics.PointF(d.widthPixels / 2f, d.heightPixels / 2f)
+        // the overlay needs focus to receive the analog stick
+        olp.flags = olp.flags and FLAG_NOT_FOCUSABLE.inv()
+        wm.updateViewLayout(overlay, olp)
+        overlay.isFocusableInTouchMode = true
+        overlay.requestFocus()
+        overlay.setOnGenericMotionListener { _, m -> onStick(m) }
+        overlay.invalidate()
+    }
+
+    private fun endCursor() {
+        if (!padMode) return
+        padMode = false
+        stickX = 0f; stickY = 0f
+        main.removeCallbacks(stickTick)
+        overlay.cursor = null
+        olp.flags = olp.flags or FLAG_NOT_FOCUSABLE
+        if (overlay.isAttachedToWindow) wm.updateViewLayout(overlay, olp)
+    }
+
+    private fun moveCursor(dx: Float, dy: Float) {
+        val c = overlay.cursor ?: return
+        val d = resources.displayMetrics
+        c.x = (c.x + dx).coerceIn(0f, d.widthPixels - 1f)
+        c.y = (c.y + dy).coerceIn(0f, d.heightPixels - 1f)
+        main.removeCallbacks(selectTimeout)
+        main.postDelayed(selectTimeout, 10000L)
+        overlay.invalidate()
+    }
+
+    private fun onStick(m: MotionEvent): Boolean {
+        if (!padMode || !m.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) return false
+        val z = m.device?.getMotionRange(MotionEvent.AXIS_Z) != null     // right stick: Z/RZ, or RX/RY
+        val x = m.getAxisValue(if (z) MotionEvent.AXIS_Z else MotionEvent.AXIS_RX)
+        val y = m.getAxisValue(if (z) MotionEvent.AXIS_RZ else MotionEvent.AXIS_RY)
+        val move = Math.hypot(x.toDouble(), y.toDouble()) > 0.2          // ignore stick drift
+        stickX = if (move) x else 0f
+        stickY = if (move) y else 0f
+        main.removeCallbacks(stickTick)
+        if (move) stickTick.run()
+        return true
+    }
+
+    private val stickTick = object : Runnable {
+        override fun run() {
+            if (!padMode || (stickX == 0f && stickY == 0f)) return
+            val step = prefs.getInt("stick_speed", 5) * 1.5f * resources.displayMetrics.density
+            moveCursor(stickX * step, stickY * step)
+            main.postDelayed(this, 16L)
+        }
+    }
+
+    // While the cursor is shown: arrows/D-pad move, Enter or A reads, Esc or B cancels
+    private fun cursorKey(e: KeyEvent): Boolean {
+        if (!padMode) return false
+        val down = e.action == KeyEvent.ACTION_DOWN
+        val step = prefs.getInt("stick_speed", 5) * 4f * resources.displayMetrics.density
+        when (e.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (down) moveCursor(-step, 0f)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (down) moveCursor(step, 0f)
+            KeyEvent.KEYCODE_DPAD_UP -> if (down) moveCursor(0f, -step)
+            KeyEvent.KEYCODE_DPAD_DOWN -> if (down) moveCursor(0f, step)
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> if (!down) {
+                val c = overlay.cursor ?: return true
+                val x = c.x; val y = c.y
+                disarm()
+                main.postDelayed({ readAt(x, y) }, 80L)
+            }
+            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> if (!down) disarm()
+            else -> return false
+        }
+        return true
+    }
+
+    // Gamepad: hold Select, then X = cursor, B = stop, Y = read the whole screen
+    private fun padShortcut(e: KeyEvent): Boolean {
+        if (!prefs.getBoolean("gamepad", false)) return false
+        if (e.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) { selectHeld = e.action == KeyEvent.ACTION_DOWN; return false }
+        val k = e.keyCode
+        if (!selectHeld || (k != KeyEvent.KEYCODE_BUTTON_X && k != KeyEvent.KEYCODE_BUTTON_B && k != KeyEvent.KEYCODE_BUTTON_Y)) return false
+        if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) when (k) {
+            KeyEvent.KEYCODE_BUTTON_X -> if (selecting) disarm() else startCursor()
+            KeyEvent.KEYCODE_BUTTON_B -> tts?.stop()
+            else -> readWhole()
+        }
+        return true
+    }
+
+    // ---------- mouse reading (Android 16+): read what the pointer rests on ----------
+    private var mouseReading = false          // never saved: always off after a restart
+    private var mouseX = 0f
+    private var mouseY = 0f
+    private var lastHover: String? = null
+
+    private fun setMouseReading(on: Boolean) {
+        main.removeCallbacks(hoverRead)
+        lastHover = null
+        val info = serviceInfo ?: return
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 36) throw UnsupportedOperationException()
+            val source = if (on) android.view.InputDevice.SOURCE_MOUSE else 0
+            // "observed" keeps the mouse working normally; if this call is missing, nothing is changed
+            info.javaClass.getMethod("setObservedMotionEventSources", Int::class.javaPrimitiveType).invoke(info, source)
+            info.motionEventSources = source
+            serviceInfo = info
+            mouseReading = on
+            say(if (on) "Mouse reading on" else "Mouse reading off")
+        } catch (e: Exception) {
+            say("Mouse reading is not supported on this phone")
+        }
+    }
+
+    override fun onMotionEvent(e: MotionEvent) {
+        if (!mouseReading || selecting || e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return
+        if (Math.hypot((e.rawX - mouseX).toDouble(), (e.rawY - mouseY).toDouble()) < 4) return
+        mouseX = e.rawX; mouseY = e.rawY
+        main.removeCallbacks(hoverRead)
+        main.postDelayed(hoverRead, 500L)          // wait until the pointer rests
+    }
+
+    private val hoverRead = Runnable {
+        val x = mouseX.toInt(); val y = mouseY.toInt()
+        Thread {
+            val m = itemAt(buildItems(null, null), x, y)
+            main.post {
+                if (mouseReading && m != null && m != lastHover) speak(m)
+                lastHover = m
+            }
+        }.start()
+    }
 
     private fun sayTyped(t: String) {
         val k = prefs.getInt("rate", 0)
