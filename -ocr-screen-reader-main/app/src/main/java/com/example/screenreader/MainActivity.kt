@@ -12,6 +12,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -39,10 +40,11 @@ class MainActivity : Activity() {
     private var sub = 0
     private var step = -1                 // -1 = settings screen, 0..4 = intro steps
     private var statusView: TextView? = null
+    private var mainSwitch: Switch? = null
     private val lastStep = 4
     private val good = 0xFF00E676.toInt()
     private val bad = 0xFFFF5252.toInt()
-    private val fixedKeySha = "859b68d40513f8121239a137e4970353dd9a630063bc5302c1abcbf65bc73b94"
+    private val fixedKeySha = "e7946c97fed90cbbb16200aee0646c9b9996e76bc75f75e7621a764aa913138d"
     private val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
     private val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
 
@@ -69,7 +71,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (step >= 0) showStep(step) else statusView?.let { refreshStatus(it) }
+        if (step >= 0) showStep(step) else { statusView?.let { refreshStatus(it) }; mainSwitch?.isChecked = serviceOn() }
     }
 
     // ---------- helpers ----------
@@ -148,6 +150,32 @@ class MainActivity : Activity() {
     private fun screen(root: LinearLayout) = setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(root) })
 
     private fun openAccessibility() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    private fun pickGames() {
+        val pm = packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { Pair(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
+            .distinctBy { it.first }.filter { it.first != packageName }.sortedBy { it.second.lowercase() }
+        val picked = (prefs.getStringSet("game_pkgs", emptySet()) ?: emptySet()).toMutableSet()
+        val checked = BooleanArray(apps.size) { apps[it].first in picked }
+        dialogBuilder().setTitle("Game apps")
+            .setMultiChoiceItems(apps.map { it.second }.toTypedArray(), checked) { _, i, on ->
+                if (on) picked.add(apps[i].first) else picked.remove(apps[i].first)
+            }
+            .setPositiveButton("Save") { _, _ -> prefs.edit().putStringSet("game_pkgs", picked).apply() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun openAutostart() {
+        val tries = listOf(
+            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")))
+        for (i in tries) { try { startActivity(i); return } catch (e: Exception) {} }
+        openAppInfo()
+    }
+    private fun openBattery() {
+        try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (e: Exception) { openAppInfo() }
+    }
     private fun openAppInfo() = startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
     private fun openTts() {
         try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
@@ -162,6 +190,7 @@ class MainActivity : Activity() {
     private fun showStep(i: Int) {
         step = i
         statusView = null
+        mainSwitch = null
         val root = page()
         if (i == 0) {
             root.addView(ImageView(this).apply {
@@ -261,6 +290,19 @@ class MainActivity : Activity() {
         step = -1
         val root = page()
         root.addView(header())
+        // Main on/off switch, like other accessibility apps. Android only lets the user change it in Accessibility settings.
+        val mc = newCard(root)
+        val sw = Switch(this).apply {
+            text = "Use OCR Screen Reader"; setTextColor(tx); textSize = 18f; setPadding(0, dp(10), 0, dp(4))
+            isChecked = serviceOn()
+            val on = intArrayOf(android.R.attr.state_checked)
+            thumbTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf(accent, 0xFF8A8A9A.toInt()))
+            trackTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf((accent and 0xFFFFFF) or 0x66000000, 0x55888899))
+            setOnClickListener { isChecked = serviceOn(); openAccessibility() }
+        }
+        mainSwitch = sw
+        mc.addView(sw)
+        mc.addView(text("Tap to turn the service on or off in Android Accessibility settings. If it says “This service is malfunctioning” there, turn it off and on again.", 13f, false, sub))
         val c = newCard(root)
         val st = text("", 16f, true)
         refreshStatus(st)
@@ -275,10 +317,51 @@ class MainActivity : Activity() {
         root.addView(button("Enable OCR Screen Reader in Accessibility") { openAccessibility() })
         root.addView(button("Text-to-speech settings (engine/voice)") { openTts() })
         newCard(root).apply {
-            addView(text("Select to speak", 17f, true, accent))
-            addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the floating button, or double-press the navigation bar button, to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
+            addView(text("Keep it running", 17f, true, accent))
+            addView(text("Some phones (Xiaomi, Oppo, Vivo, Samsung) stop the service when you close the app from recent apps, then Android shows “malfunctioning”. To prevent that:\n• Allow Autostart for this app.\n• Set Battery saver to “No restrictions”.\n• Lock the app in recent apps (pull down or long press its card, then tap the lock).", 14f))
         }
-        toggle(root, "Show floating button", "show_float", true,
+        root.addView(button("Autostart / background settings") { openAutostart() })
+        root.addView(button("Battery settings") { openBattery() })
+        newCard(root).apply {
+            addView(text("Select to speak", 17f, true, accent))
+            addView(text("1. Tap the orange speaker button 🔊 (you can drag it anywhere; it shows by itself in games), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Everything the area touches is read.\n3. Long press the floating button to read the whole screen (the navigation bar double-press is optional in settings).\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
+        }
+        toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
+            "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
+        run {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val mx = am.getStreamMaxVolume(AudioManager.STREAM_ACCESSIBILITY)
+            val vc = newCard(root)
+            val tv = text("Speech volume (accessibility): ${am.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY)} / $mx", 15f, true)
+            val sb = SeekBar(this).apply {
+                max = mx; progress = am.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY)
+                progressTintList = ColorStateList.valueOf(accent)
+                thumbTintList = ColorStateList.valueOf(accent)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                        if (u) am.setStreamVolume(AudioManager.STREAM_ACCESSIBILITY, p, 0)
+                        tv.text = "Speech volume (accessibility): $p / $mx"
+                    }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            }
+            vc.addView(tv); vc.addView(sb)
+            vc.addView(text("This is the volume of the voice. It is separate from media volume.", 13f, false, sub))
+        }
+        toggle(root, "Volume keys change speech volume", "vol_keys", true,
+            "While the voice is speaking (and for a few seconds after), the phone's volume keys change the speech volume. At other times they work normally.")
+        toggle(root, "Auto-detect games", "auto_detect", true,
+            "Apps that draw their own screen and give almost no text data (most games) are found automatically a moment after they open. They then get the blue button and OCR, like the games you choose below.")
+        root.addView(button("Forget auto-detected games") { prefs.edit().remove("auto_found2").apply(); toast("Cleared") })
+        toggle(root, "Turn on OCR automatically in games", "auto_ocr_games", true,
+            "When a game is in front, Read images (OCR) is used automatically, because games usually give no text data. In other apps it follows the “Read images (OCR)” switch.")
+        toggle(root, "Double-press reads the whole screen", "nav_double", false,
+            "Off by default so an accidental double press does nothing extra. On: pressing the navigation bar button twice quickly reads everything on the screen.")
+        toggle(root, "Show floating button automatically in games", "auto_games", true,
+            "The floating button appears by itself (blue while OCR is on) when a game is in front, and hides in other apps (unless “Show floating button” below is on). Games are found by Android's game category plus the apps you choose here.")
+        root.addView(button("Choose game apps") { pickGames() })
+        toggle(root, "Show floating button", "show_float", false,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
         toggle(root, "Always-on hold to read (advanced)", "always_on", false,
             "Off by default. When on, the app watches every touch so you can rest a finger on text to read it. This can delay taps and swipes in games, so normally use the speaker button instead. With it on, the button only stops reading (long press = pause).")
@@ -296,10 +379,12 @@ class MainActivity : Activity() {
             } else stopService(Intent(this, CaptureService::class.java))
         }
         toggle(root, "Read images (OCR)", "read_images", false,
-            "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: reads by OCR on a screenshot instead, so text in games and images can be read. OCR does not use the app's text data.")
+            "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
+        slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
+        root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides are swipes or a dragged area.", 13f, false, sub))
         slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
         root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
-        slider(root, "Button opacity", "opacity", 20, 100, 67) { "$it%" }
+        slider(root, "Button opacity", "opacity", 20, 100, 90) { "$it%" }
         slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
         slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
         slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
@@ -313,7 +398,7 @@ class MainActivity : Activity() {
     }
 
     // ---------- updates ----------
-    private val repo = "Judy-mark/ocr-screen-reader"
+    private val repo = "Judy-mark/-ocr-screen-reader"
     private var dlReceiver: BroadcastReceiver? = null
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
@@ -383,7 +468,12 @@ class MainActivity : Activity() {
                     else if (manual) toast("You have the latest version.")
                 }
             } catch (e: Exception) {
-                runOnUiThread { if (manual) toast("Could not check for updates. Check your internet and try again.") }
+                val why = when {
+                    (e.message ?: "").startsWith("HTTP 404") -> "No release found for $repo. Check the repository name, and that a build has published a release."
+                    (e.message ?: "").startsWith("HTTP") -> "GitHub answered ${e.message} for $repo."
+                    else -> "Could not reach GitHub (${e.javaClass.simpleName}). Check your internet."
+                }
+                runOnUiThread { if (manual) toast("Could not check for updates. $why") }
             }
         }.start()
     }
