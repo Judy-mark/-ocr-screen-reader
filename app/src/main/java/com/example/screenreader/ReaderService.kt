@@ -66,7 +66,7 @@ class ReaderService : AccessibilityService() {
     private var selY = 0f
     private val selectTimeout = Runnable { disarm() }
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-        main.post { updateGame(); applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
+        main.post { applyEvents(); updateGame(); applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
     }
 
     // ---------------- TTS (follows the system default engine) ----------------
@@ -298,6 +298,7 @@ class ReaderService : AccessibilityService() {
         applyStyle()
         wm.addView(btn, lp)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        applyEvents()
         updateGame()
         applyMode()
 
@@ -939,12 +940,31 @@ class ReaderService : AccessibilityService() {
 
     private var lastHardKey = 0L
 
+    private fun sayTyped(t: String) {
+        val k = prefs.getInt("rate", 0)
+        val normal = if (k > 0) 0.4f + 0.1f * k
+            else Settings.Secure.getInt(contentResolver, "tts_default_rate", 100) / 100f
+        tts?.setSpeechRate(normal * 1.4f)
+        lastSpoke = System.currentTimeMillis()
+        tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "typing")
+        tts?.setSpeechRate(normal)          // normal reading keeps its own speed
+    }
+
+    // Listen to text changes only while a typing switch is on (saves battery)
+    private fun applyEvents() {
+        val info = serviceInfo ?: return
+        var types = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (prefs.getBoolean("speak_soft_keys", false) || prefs.getBoolean("speak_hard_keys", false))
+            types = types or AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        if (info.eventTypes != types) { info.eventTypes = types; serviceInfo = info }
+    }
+
     // Says each typed letter, the finished word after a space or punctuation, and a deleted letter
     private fun speakTyping(e: AccessibilityEvent) {
         val hard = System.currentTimeMillis() - lastHardKey < 700L
         if (!prefs.getBoolean(if (hard) "speak_hard_keys" else "speak_soft_keys", false) || !ready) return
-        if (e.source?.isEditable != true && e.className?.toString()?.endsWith("EditText") != true) return
-        if (e.isPassword) { if (e.addedCount > 0) say("dot"); return }
+        if (e.className?.toString()?.endsWith("EditText") != true && e.source?.isEditable != true) return
+        if (e.isPassword) { if (e.addedCount > 0) sayTyped("dot"); return }
         val text = e.text.joinToString("")
         val before = e.beforeText?.toString() ?: ""
         val from = e.fromIndex
@@ -956,11 +976,11 @@ class ReaderService : AccessibilityService() {
         val fresh = added.substring(same)
         if (fresh.isEmpty()) {
             val gone = removed.substring(same)
-            if (gone.length == 1) say(if (gone == " ") "space deleted" else "$gone deleted")
+            if (gone.length == 1) sayTyped(if (gone == " ") "space deleted" else "$gone deleted")
         } else if (fresh.all { !it.isLetterOrDigit() }) {
             val word = text.substring(0, from + same).takeLastWhile { !it.isWhitespace() }
-            say(word.ifBlank { if (fresh == " ") "space" else fresh })
-        } else say(fresh)
+            sayTyped(word.ifBlank { if (fresh == " ") "space" else fresh })
+        } else sayTyped(fresh)
     }
     override fun onInterrupt() { tts?.stop() }
     override fun onDestroy() {

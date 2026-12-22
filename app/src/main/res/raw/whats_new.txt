@@ -1,3 +1,4 @@
+• Faster speech while typing, and less battery use when the typing switches are off.
 • Speak typing (two new switches). Tapping anywhere on a long button reads it, large text blocks are read, and very long text no longer stays silent.
 • Comments: reads the comment text without the extra description.
 • Reads only the text you tap (turn on “Read the whole row” for the old way). No more “Unlabeled icon”, and the status bar battery is read again.
