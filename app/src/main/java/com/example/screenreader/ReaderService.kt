@@ -21,6 +21,7 @@ import android.view.*
 import android.view.WindowManager.LayoutParams.*
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
@@ -80,7 +81,13 @@ class ReaderService : AccessibilityService() {
         if (k > 0) tts?.setSpeechRate(0.4f + 0.1f * k)   // 0 = follow system
         tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "sr")
     }
+    private var lastText = ""
+    private var lastAt = 0L
     private fun speak(t: String) {
+        // Spamming taps on the same text reads it only once
+        val now = System.currentTimeMillis()
+        if (t == lastText && (tts?.isSpeaking == true || now - lastAt < 1500L)) return
+        lastText = t; lastAt = now
         if (curEngine() != engine) { pending = t; initTts() }
         else if (!ready) pending = t
         else say(t)
@@ -149,7 +156,7 @@ class ReaderService : AccessibilityService() {
         when (e.action) {
             MotionEvent.ACTION_DOWN -> { selX = e.rawX; selY = e.rawY; main.removeCallbacks(selectTimeout) }
             MotionEvent.ACTION_MOVE -> {
-                if (Math.hypot((e.rawX - selX).toDouble(), (e.rawY - selY).toDouble()) > 40) {
+                if (Math.hypot((e.rawX - selX).toDouble(), (e.rawY - selY).toDouble()) > tol()) {
                     overlay.rect = RectF(minOf(selX, e.rawX), minOf(selY, e.rawY), maxOf(selX, e.rawX), maxOf(selY, e.rawY))
                     overlay.invalidate()
                 }
@@ -158,7 +165,6 @@ class ReaderService : AccessibilityService() {
                 val r = overlay.rect
                 val x = selX; val y = selY
                 disarm()
-                tts?.stop()
                 main.postDelayed({
                     if (r != null) readRect(Rect(r.left.toInt(), r.top.toInt(), r.right.toInt(), r.bottom.toInt()))
                     else readAt(x, y)
@@ -190,6 +196,7 @@ class ReaderService : AccessibilityService() {
         overlay.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
     }
 
+    private fun tol() = prefs.getInt("slide_tol", 24) * resources.displayMetrics.density
     private fun holdMs() = prefs.getInt("hold_ms", 400).toLong()
     private fun longMs() = prefs.getInt("long_ms", 1000).toLong()
     private fun longOn() = prefs.getBoolean("long_press", true)
@@ -242,7 +249,8 @@ class ReaderService : AccessibilityService() {
                     if (Math.abs(dx) > 15 || Math.abs(dy) > 15) moved = true
                     if (moved) { lp.x = ox + dx.toInt(); lp.y = oy + dy.toInt(); wm.updateViewLayout(btn, lp) }
                 }
-                MotionEvent.ACTION_UP -> if (!moved) {
+                MotionEvent.ACTION_UP -> if (!moved && System.currentTimeMillis() - lastBtn > 300L) {
+                    lastBtn = System.currentTimeMillis()
                     if (System.currentTimeMillis() - down > 600) onLongPress() else onTap()
                 }
             }
@@ -258,8 +266,10 @@ class ReaderService : AccessibilityService() {
     }
 
     private var lastNavClick = 0L
+    private var lastBtn = 0L
     private val navCallback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
         override fun onClicked(controller: AccessibilityButtonController) {
+            if (!prefs.getBoolean("use_nav", true)) return
             val now = System.currentTimeMillis()
             if (now - lastNavClick < 500L) {          // double press = read the whole screen
                 lastNavClick = 0L
@@ -288,7 +298,7 @@ class ReaderService : AccessibilityService() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     gex = e.rawX; gey = e.rawY
-                    if (hold && !dragPass && Math.hypot((e.rawX - ax).toDouble(), (e.rawY - ay).toDouble()) > 40) {
+                    if (hold && !dragPass && Math.hypot((e.rawX - ax).toDouble(), (e.rawY - ay).toDouble()) > tol()) {
                         if (!holding) cancelTimers()                                   // moved before the hold = swipe
                         else if (longReady) { dragPass = true; gtMove = System.currentTimeMillis() }   // long press, then slide
                         else armHold(e.rawX, e.rawY)                                   // exploring: read what is under the finger when it rests
@@ -305,21 +315,19 @@ class ReaderService : AccessibilityService() {
 
     // ---------------- gestures ----------------
     private fun onGesture(read: Boolean) {
-        val moved = Math.hypot((gex - gsx).toDouble(), (gey - gsy).toDouble()) > 30
+        val moved = Math.hypot((gex - gsx).toDouble(), (gey - gsy).toDouble()) > tol()
         val dur = (System.currentTimeMillis() - gt0).coerceIn(20L, 3000L)
         val sx = gsx; val sy = gsy; val ex = gex; val ey = gey
         if (moved) {
             replay(sx, sy, ex, ey, (dur / prefs.getInt("swipe_speed", 3)).coerceAtLeast(30L))
             return
         }
-        tts?.stop()
-        if (read) readAt(sx, sy)            // reading never waits for the tap
+        if (read) readAt(sx, sy) else tts?.stop()   // reading never waits for the tap
         replay(sx, sy, sx, sy, dur)
     }
 
     private fun onHoldFire() {
         holding = true
-        tts?.stop()
         overlay.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
         readAt(ax, ay)
     }
@@ -499,39 +507,76 @@ class ReaderService : AccessibilityService() {
         return if (bd <= prefs.getInt("radius", 120).toFloat()) best else null
     }
 
-    // Text data from the app's own accessibility info (what other screen readers use)
-    private fun nodeTextAt(x: Int, y: Int): String? {
-        val root = rootInActiveWindow ?: return null
-        var best: String? = null
-        var bestArea = Long.MAX_VALUE
-        val r = Rect()
-        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || depth > 60 || !n.isVisibleToUser) return
-            n.getBoundsInScreen(r)
-            if (r.contains(x, y)) {
-                val t = (n.text?.toString() ?: "").ifBlank { n.contentDescription?.toString() ?: "" }
-                if (t.isNotBlank()) {
-                    val area = r.width().toLong() * r.height().toLong()
-                    if (area < bestArea) { bestArea = area; best = t }
-                }
+    // All windows on screen (app, status bar with battery/clock, navigation bar, popups), top-most first
+    private fun roots(): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        try {
+            for (w in windows) {
+                if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+                val r = w.root ?: continue
+                if (r.packageName?.toString() == packageName) continue
+                out.add(r)
             }
-            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        } catch (e: Exception) {}
+        if (out.isEmpty()) rootInActiveWindow?.let { out.add(it) }
+        return out
+    }
+
+    // Name of an item: its text, description or state, or, for an icon with no label, a name made from its id
+    private fun labelOf(n: AccessibilityNodeInfo): String {
+        val parts = ArrayList<String>()
+        n.text?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        n.contentDescription?.toString()?.takeIf { it.isNotBlank() && !parts.contains(it) }?.let { parts.add(it) }
+        if (parts.isEmpty()) n.tooltipText?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        if (parts.isEmpty()) n.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        n.stateDescription?.toString()?.takeIf { it.isNotBlank() && !parts.contains(it) }?.let { parts.add(it) }
+        if (parts.isNotEmpty()) return parts.joinToString(", ")
+        val cls = n.className?.toString() ?: ""
+        val icon = cls.endsWith("ImageView") || cls.endsWith("ImageButton") || cls.endsWith("Button")
+        if (n.childCount == 0 && (n.isClickable || icon)) {
+            val id = n.viewIdResourceName?.substringAfterLast('/')
+                ?.replace(Regex("^(ic|icon|btn|button|img|iv|ib)_"), "")
+                ?.replace(Regex("[_\\-]+"), " ")?.trim()
+            if (!id.isNullOrBlank()) return id
+            if (n.isClickable) return "button"
         }
-        walk(root, 0)
-        return best
+        return ""
+    }
+
+    // Text data from the apps' own accessibility info (what other screen readers use), all windows
+    private fun nodeTextAt(x: Int, y: Int): String? {
+        val r = Rect()
+        for (root in roots()) {
+            var best: String? = null
+            var bestArea = Long.MAX_VALUE
+            fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+                if (n == null || depth > 60 || !n.isVisibleToUser) return
+                n.getBoundsInScreen(r)
+                if (r.contains(x, y)) {
+                    val t = labelOf(n)
+                    if (t.isNotBlank()) {
+                        val area = r.width().toLong() * r.height().toLong()
+                        if (area < bestArea) { bestArea = area; best = t }
+                    }
+                }
+                for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+            }
+            walk(root, 0)
+            if (best != null) return best
+        }
+        return null
     }
 
     private fun collectText(accept: (Rect) -> Boolean): String? {
-        val root = rootInActiveWindow ?: return null
         val items = ArrayList<Triple<Int, Int, String>>()
         val r = Rect()
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 60 || !n.isVisibleToUser) return
-            val t = (n.text?.toString() ?: "").ifBlank { n.contentDescription?.toString() ?: "" }
+            val t = labelOf(n)
             if (t.isNotBlank()) { n.getBoundsInScreen(r); if (accept(r)) items.add(Triple(r.top, r.left, t)) }
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
         }
-        walk(root, 0)
+        for (root in roots()) walk(root, 0)
         if (items.isEmpty()) return null
         items.sortWith(compareBy<Triple<Int, Int, String>>({ it.first / 40 }, { it.second }))
         return items.map { it.third }.distinct().joinToString(". ")

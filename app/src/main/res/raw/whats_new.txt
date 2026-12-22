@@ -1,3 +1,4 @@
+• Reads the whole screen including the status bar (battery, clock) and unlabeled icons. Spamming a tap reads the text only once. A small slide still counts as a tap (adjustable). Separate switches for the navigation bar button and the floating button.
 • Main "Use OCR Screen Reader" switch at the top of Settings, and a "Keep it running" section (Autostart and battery shortcuts) to stop the service being killed when you close the app.
 • Select to speak now shows a yellow outline around the whole screen instead of a red tint, and speech uses the Accessibility volume.
 • New "Read images (OCR)" switch in Settings. Off: only the text data apps provide is read. On: text is read by OCR on a screenshot, so games and images work.

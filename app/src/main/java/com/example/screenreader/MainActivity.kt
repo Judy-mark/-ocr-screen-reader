@@ -43,7 +43,7 @@ class MainActivity : Activity() {
     private val lastStep = 4
     private val good = 0xFF00E676.toInt()
     private val bad = 0xFFFF5252.toInt()
-    private val fixedKeySha = "859b68d40513f8121239a137e4970353dd9a630063bc5302c1abcbf65bc73b94"
+    private val fixedKeySha = "e7946c97fed90cbbb16200aee0646c9b9996e76bc75f75e7621a764aa913138d"
     private val MATCH = LinearLayout.LayoutParams.MATCH_PARENT
     private val WRAP = LinearLayout.LayoutParams.WRAP_CONTENT
 
@@ -310,6 +310,8 @@ class MainActivity : Activity() {
             addView(text("Select to speak", 17f, true, accent))
             addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the floating button, or double-press the navigation bar button, to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
         }
+        toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
+            "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
         toggle(root, "Show floating button", "show_float", true,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
         toggle(root, "Always-on hold to read (advanced)", "always_on", false,
@@ -329,6 +331,8 @@ class MainActivity : Activity() {
         }
         toggle(root, "Read images (OCR)", "read_images", false,
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: reads by OCR on a screenshot instead, so text in games and images can be read. OCR does not use the app's text data.")
+        slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
+        root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides are swipes or a dragged area.", 13f, false, sub))
         slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
         root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
         slider(root, "Button opacity", "opacity", 20, 100, 67) { "$it%" }
