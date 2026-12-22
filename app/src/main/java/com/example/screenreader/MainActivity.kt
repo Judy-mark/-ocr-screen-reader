@@ -363,14 +363,6 @@ class MainActivity : Activity() {
         root.addView(button("Choose game apps") { pickGames() })
         toggle(root, "Show floating button", "show_float", false,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
-        toggle(root, "Always-on hold to read (advanced)", "always_on", false,
-            "Off by default. When on, the app watches every touch so you can rest a finger on text to read it. This can delay taps and swipes in games, so normally use the speaker button instead. With it on, the button only stops reading (long press = pause).")
-        toggle(root, "Hold to read", "hold_mode", true,
-            "Always-on mode only. On: rest your finger on text without moving and it is read (the phone vibrates). The app does not get that touch, so nothing is pressed. A quick tap or a swipe works normally in the app. After a hold, slide to other text and rest again to read it. Off: every tap reads and also presses (the tap is never delayed).")
-        slider(root, "Hold time", "hold_ms", 300, 1500, 400) { "$it ms" }
-        toggle(root, "Long press in apps", "long_press", true,
-            "Keep your finger on the screen longer than the long press time. The phone vibrates again, and when you lift your finger the app gets a real long press (for example Facebook reactions). You can slide to a reaction before lifting.")
-        slider(root, "Long press time", "long_ms", 600, 3000, 1000) { "$it ms" }
         toggle(root, "Live capture (faster, uses more battery)", "live_capture", false,
             "Keeps reading the screen in the background so the text is ready when you tap. Android asks for screen-capture permission and shows a notification while it is on. Off by default.") { on ->
             if (on) {
@@ -381,9 +373,7 @@ class MainActivity : Activity() {
         toggle(root, "Read images (OCR)", "read_images", false,
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
         slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
-        root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides are swipes or a dragged area.", 13f, false, sub))
-        slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
-        root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
+        root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides select a dragged area.", 13f, false, sub))
         slider(root, "Button opacity", "opacity", 20, 100, 90) { "$it%" }
         slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
         slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }

@@ -1,3 +1,6 @@
+• Removed the Always-on hold to read mode and its settings.
+• Icons without text are announced in every app.
+• Control Center: tapping a tile reads the tile (with the Wi-Fi or Bluetooth name when the tile shows it) instead of just “Control center”.
 • A short C note plays when there is no text to read.
 • Buttons and icons without text are now announced (e.g. in Control Center). The app's own text is read first and OCR is used only where there is none. Fixed apps like Messenger being wrongly detected as games.
 • Reads the whole row you tap, like Select to Speak: for example a Messenger chat is read as the name, the message and the time together.

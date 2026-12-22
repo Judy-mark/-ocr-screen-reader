@@ -57,7 +57,7 @@ class ReaderService : AccessibilityService() {
     private val gameCat = HashMap<String, Boolean>()
     private val prefs by lazy { getSharedPreferences("sr", Context.MODE_PRIVATE) }
     private val readImages get() = prefs.getBoolean("read_images", false) || (inGame && prefs.getBoolean("auto_ocr_games", true))   // off = text data only, on = OCR only
-    private val alwaysOn get() = prefs.getBoolean("always_on", false)
+    private val alwaysOn = false       // always-on mode was removed; an old saved setting is ignored
     private var selecting = false
     private var quiet = false          // armed but not tinted yet, so the first screenshot is clean
     private var preAt = 0L
@@ -469,7 +469,11 @@ class ReaderService : AccessibilityService() {
     private fun realText(items: List<Item>): List<Item> {
         val d = resources.displayMetrics
         val half = d.widthPixels.toLong() * d.heightPixels / 2
-        return items.filter { !it.generic && it.rect.width().toLong() * it.rect.height() < half }
+        val icon = 96 * d.density
+        return items.filter {
+            val small = it.rect.width() <= icon && it.rect.height() <= icon
+            (!it.generic || (!inGame && small)) && it.rect.width().toLong() * it.rect.height() < half
+        }
     }
 
     private fun ocrRead(x: Float, y: Float) {
@@ -564,7 +568,7 @@ class ReaderService : AccessibilityService() {
     // ---- fast lookup: a snapshot of every labelled item on screen, built in the background ----
     // A "group" is a row/card the user can tap (for example a chat in Messenger): its texts are read together
     private class Group(val rect: Rect, val label: String?)
-    private class Item(val rect: Rect, val label: String, val win: Int, val group: Group?, val self: Boolean, val generic: Boolean)
+    private class Item(val rect: Rect, val label: String, val win: Int, val group: Group?, val self: Boolean, val generic: Boolean, val system: Boolean)
     @Volatile private var cache: List<Item>? = null
     @Volatile private var cacheAt = 0L
     @Volatile private var cacheBuilding = false
@@ -597,12 +601,15 @@ class ReaderService : AccessibilityService() {
                 val t = labelOf(n)
                 var g = grp
                 var self = false
-                if (g == null && depth > 0 && n.isClickable && n.childCount > 0) {
+                val dm = resources.displayMetrics
+                val panel = r.width().toLong() * r.height() > dm.widthPixels.toLong() * dm.heightPixels / 4
+                if (g == null && depth > 0 && n.isClickable && n.childCount > 0 && !panel) {
                     g = Group(Rect(r), t.takeIf { it.isNotBlank() })
                     self = true
                 }
                 val name = t.ifBlank { fallbackName(n, r) }
-                if (name.isNotBlank() && !r.isEmpty) items.add(Item(r, name, w, g, self, t.isBlank() && !system))
+                val panelTitle = panel && n.childCount > 0
+                if (name.isNotBlank() && !r.isEmpty && !panelTitle) items.add(Item(r, name, w, g, self, t.isBlank() && !system, system))
                 for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, g)
             }
             walk(root, 0, null)
@@ -614,7 +621,7 @@ class ReaderService : AccessibilityService() {
     // Texts to speak, without repeating what a labelled row already says
     private fun joinLabels(list: List<Item>): String {
         val out = ArrayList<String>()
-        val src = list.filter { it.group?.label == null || it.self }
+        val src = list.filter { (it.group?.label == null || it.self) && it.label != "Unlabeled icon" }
             .sortedWith(compareBy<Item>({ it.rect.top / 30 }, { it.rect.left }))
         for (i in src) if (out.none { it.contains(i.label, true) }) out.add(i.label)
         return out.joinToString(". ")
@@ -632,7 +639,11 @@ class ReaderService : AccessibilityService() {
         }
         val hit = best ?: return null
         val g = hit.group ?: return hit.label
-        g.label?.let { return it }
+        g.label?.let { label ->
+            if (!hit.system) return label
+            val inside = items.filter { it.group === g && !it.self && !it.generic }.map { it.label }
+            return (listOf(label) + inside.filter { !label.contains(it, true) }).distinct().joinToString(". ")
+        }
         val d = resources.displayMetrics
         val big = g.rect.width().toLong() * g.rect.height() > 0.5 * d.widthPixels * d.heightPixels
         val members = items.filter { it.group === g }
@@ -699,7 +710,8 @@ class ReaderService : AccessibilityService() {
         if (hasText(n, 0)) return ""                 // its children are read instead
         val d = resources.displayMetrics
         if (r.width().toLong() * r.height() > d.widthPixels.toLong() * d.heightPixels / 4) return ""
-        val name = idName(n) ?: if (!control) null
+        val small = r.width() <= 96 * d.density && r.height() <= 96 * d.density
+        val name = idName(n) ?: if (!control) { if (icon && small) "Unlabeled icon" else null }
             else if (n.rangeInfo != null) "Slider" else "Unlabeled button"
         return listOfNotNull(name, stateOf(n)).joinToString(", ")
     }
