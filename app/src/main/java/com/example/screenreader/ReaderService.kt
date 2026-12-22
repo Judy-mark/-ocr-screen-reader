@@ -464,7 +464,7 @@ class ReaderService : AccessibilityService() {
     private fun readAt(x: Float, y: Float) {
         Thread {
             val ocrOn = readImages
-            val items = freshCache() ?: buildItems(x.toInt(), y.toInt())
+            val items = freshCache() ?: buildItems(null, null)
             // in OCR mode, ignore made-up names and screen-sized labels so games still get OCR
             val m = itemAt(if (ocrOn) realText(items) else items, x.toInt(), y.toInt())
                 ?: if (ocrOn) null else batteryAt(x, y)
@@ -650,7 +650,7 @@ class ReaderService : AccessibilityService() {
             val b = best
             if (b == null || i.win < b.win || (i.win == b.win && a < bestArea)) { best = i; bestArea = a }
         }
-        val hit = best ?: return buttonAt(items, x, y)
+        val hit = best ?: return buttonAt(items, x, y) ?: nearest(items, x, y)
         val g = hit.group ?: return hit.label
         // apps: only the tapped text, unless "Read the whole row" is on
         if (!hit.system && !prefs.getBoolean("whole_row", false))
@@ -674,6 +674,13 @@ class ReaderService : AccessibilityService() {
         g.label?.let { return it }
         val members = items.filter { it.group === g }
         return if (members.size <= 3) joinLabels(members).ifBlank { null } else null
+    }
+
+    // The closest text within a small distance (32 dp) of the finger
+    private fun nearest(items: List<Item>, x: Int, y: Int): String? {
+        fun dist(r: Rect) = Math.hypot(maxOf(r.left - x, 0, x - r.right).toDouble(), maxOf(r.top - y, 0, y - r.bottom).toDouble())
+        val i = items.filter { !it.label.startsWith("Unlabeled") }.minByOrNull { dist(it.rect) } ?: return null
+        return if (dist(i.rect) <= 32 * resources.displayMetrics.density) i.label else null
     }
 
     // Battery level, for when the status bar battery has no readable text

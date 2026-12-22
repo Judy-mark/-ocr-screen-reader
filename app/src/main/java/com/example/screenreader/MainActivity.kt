@@ -286,6 +286,48 @@ class MainActivity : Activity() {
         c.addView(tv); c.addView(sb)
     }
 
+    // ---------- tabs ----------
+    private var curTab = 0
+
+    // Marks that the cards added after this belong to tab n
+    private fun tab(root: LinearLayout, n: Int) = root.addView(View(this).apply { tag = n })
+
+    private fun tabbed(root: LinearLayout) {
+        val names = listOf("Home", "Reading", "Button", "More")
+        val pages = names.map { page().apply { setPadding(dp(16), 0, dp(16), dp(24)) } }
+        val head = page().apply { setPadding(dp(16), dp(12), dp(16), dp(8)) }
+        val children = (0 until root.childCount).map { root.getChildAt(it) }
+        root.removeAllViews()
+        head.addView(children.first())                    // the app header stays on top
+        var n = 0
+        for (v in children.drop(1)) {
+            val t = v.tag
+            if (t is Int) n = t else pages[n].addView(v)
+        }
+        val scroll = ScrollView(this)
+        val bar = LinearLayout(this)
+        val labels = names.map { text(it, 14f, true).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(10)) } }
+        fun show(i: Int) {
+            curTab = i
+            scroll.removeAllViews(); scroll.addView(pages[i]); scroll.scrollTo(0, 0)
+            labels.forEachIndexed { k, l ->
+                l.setTextColor(if (k == i) 0xFFFFFFFF.toInt() else sub)
+                l.background = rounded(if (k == i) accent else cardBg, edge, 20, 1)
+            }
+        }
+        labels.forEachIndexed { i, l ->
+            bar.addView(l, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(3); marginEnd = dp(3) })
+            l.setOnClickListener { show(i) }
+        }
+        head.addView(bar)
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
+            addView(head)
+            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        })
+        show(curTab)
+    }
+
     private fun showSettings() {
         step = -1
         val root = page()
@@ -326,8 +368,10 @@ class MainActivity : Activity() {
             addView(text("Select to speak", 17f, true, accent))
             addView(text("1. Tap the orange speaker button 🔊 (you can drag it anywhere; it shows by itself in games), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Everything the area touches is read.\n3. Long press the floating button to read the whole screen (the navigation bar double-press is optional in settings).\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
         }
+        tab(root, 2)
         toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
             "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
+        tab(root, 1)
         run {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val mx = am.getStreamMaxVolume(AudioManager.STREAM_ACCESSIBILITY)
@@ -356,6 +400,7 @@ class MainActivity : Activity() {
         root.addView(button("Forget auto-detected games") { prefs.edit().remove("auto_found2").apply(); toast("Cleared") })
         toggle(root, "Turn on OCR automatically in games", "auto_ocr_games", true,
             "When a game is in front, Read images (OCR) is used automatically, because games usually give no text data. In other apps it follows the “Read images (OCR)” switch.")
+        tab(root, 2)
         toggle(root, "Double-press reads the whole screen", "nav_double", false,
             "Off by default so an accidental double press does nothing extra. On: pressing the navigation bar button twice quickly reads everything on the screen.")
         toggle(root, "Show floating button automatically in games", "auto_games", true,
@@ -363,6 +408,7 @@ class MainActivity : Activity() {
         root.addView(button("Choose game apps") { pickGames() })
         toggle(root, "Show floating button", "show_float", false,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
+        tab(root, 1)
         toggle(root, "Live capture (faster, uses more battery)", "live_capture", false,
             "Keeps reading the screen in the background so the text is ready when you tap. Android asks for screen-capture permission and shows a notification while it is on. Off by default.") { on ->
             if (on) {
@@ -380,17 +426,20 @@ class MainActivity : Activity() {
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
         slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
         root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides select a dragged area.", 13f, false, sub))
+        tab(root, 2)
         slider(root, "Button opacity", "opacity", 20, 100, 90) { "$it%" }
         slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
+        tab(root, 1)
         slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
         slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
+        tab(root, 3)
         toggle(root, "Gaming theme (dark)", "dark", true, "Off = light theme.")
         toggle(root, "Check for updates automatically", "auto_update", true,
             "When you open the app, it checks once in a while for a new version and shows what is new. Only the version number is requested.")
         root.addView(button("Check for updates") { checkUpdate(true) })
         root.addView(button("What's new") { showWhatsNew() })
         root.addView(button("Show intro again") { showStep(0) })
-        screen(root)
+        tabbed(root)
     }
 
     // ---------- updates ----------
