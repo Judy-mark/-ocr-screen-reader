@@ -5,7 +5,12 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
+import android.graphics.drawable.GradientDrawable
+import android.os.BatteryManager
 import android.media.AudioAttributes
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -40,8 +45,13 @@ class ReaderService : AccessibilityService() {
     private val dispatchDelay = 20L          // ms between freeing the touch and sending it to the app
     private val longReplayMs = 600L          // length of the long press sent to the app
     private var paused = false
+    private var btnBg: GradientDrawable? = null
+    private val IDLE_COLOR = 0xFFFF6D00.toInt()      // bright orange, easy to see
+    private val ARMED_COLOR = 0xFF00E676.toInt()     // bright green while waiting for your tap
+    private var inGame = false
+    private val gameCat = HashMap<String, Boolean>()
     private val prefs by lazy { getSharedPreferences("sr", Context.MODE_PRIVATE) }
-    private val readImages get() = prefs.getBoolean("read_images", false)   // off = text data only, on = OCR only
+    private val readImages get() = prefs.getBoolean("read_images", false) || (inGame && prefs.getBoolean("auto_ocr_games", true))   // off = text data only, on = OCR only
     private val alwaysOn get() = prefs.getBoolean("always_on", false)
     private var selecting = false
     private var quiet = false          // armed but not tinted yet, so the first screenshot is clean
@@ -51,7 +61,7 @@ class ReaderService : AccessibilityService() {
     private var selY = 0f
     private val selectTimeout = Runnable { disarm() }
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-        main.post { applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
+        main.post { updateGame(); applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
     }
 
     // ---------------- TTS (follows the system default engine) ----------------
@@ -99,7 +109,7 @@ class ReaderService : AccessibilityService() {
         val px = (size * resources.displayMetrics.density).toInt()
         lp.width = px; lp.height = px
         btn.textSize = size * 0.45f
-        btn.alpha = prefs.getInt("opacity", 67) / 100f
+        btn.alpha = prefs.getInt("opacity", 90) / 100f
         if (btn.isAttachedToWindow) wm.updateViewLayout(btn, lp)
     }
 
@@ -125,7 +135,9 @@ class ReaderService : AccessibilityService() {
         overlay.tint = selecting && !quiet
         overlay.invalidate()
         btn.text = if (!alwaysOn) (if (selecting) "👆" else "🔊") else if (paused) "⏸" else "⏹"
-        btn.visibility = if (prefs.getBoolean("show_float", true)) View.VISIBLE else View.GONE
+        btnBg?.setColor(if (selecting) ARMED_COLOR else IDLE_COLOR)
+        val show = prefs.getBoolean("show_float", false) || (prefs.getBoolean("auto_games", true) && inGame)
+        btn.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     // Select to speak: tap the button, then tap text (or drag over an area). Nothing watches touches until then.
@@ -134,6 +146,7 @@ class ReaderService : AccessibilityService() {
         overlay.rect = null
         // Start reading the whole screen right now, so the text is ready by the time you tap it
         token++; preOcr = null; ocrWant = false; wantArea = null
+        if (!readImages) refreshCache()
         if (readImages) {
             val live = liveText()
             if (live != null) { preOcr = live; preAt = System.currentTimeMillis(); quiet = false }
@@ -168,7 +181,7 @@ class ReaderService : AccessibilityService() {
                 main.postDelayed({
                     if (r != null) readRect(Rect(r.left.toInt(), r.top.toInt(), r.right.toInt(), r.bottom.toInt()))
                     else readAt(x, y)
-                }, 80)
+                }, if (readImages) 80L else 0L)
             }
             MotionEvent.ACTION_CANCEL -> disarm()
         }
@@ -234,7 +247,14 @@ class ReaderService : AccessibilityService() {
 
         btn = TextView(this).apply {
             textSize = 20f; gravity = Gravity.CENTER
-            setBackgroundColor(0xFF000000.toInt())
+            setTextColor(0xFFFFFFFF.toInt())
+            val d = resources.displayMetrics.density
+            btnBg = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(IDLE_COLOR)
+                setStroke((3 * d).toInt(), 0xFFFFFFFF.toInt())
+            }
+            background = btnBg
         }
         lp = WindowManager.LayoutParams(120, 120, TYPE_ACCESSIBILITY_OVERLAY,
             FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT).apply {
@@ -259,6 +279,7 @@ class ReaderService : AccessibilityService() {
         applyStyle()
         wm.addView(btn, lp)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        updateGame()
         applyMode()
 
         // Navigation-bar accessibility button (same place as Select to Speak)
@@ -271,7 +292,11 @@ class ReaderService : AccessibilityService() {
         override fun onClicked(controller: AccessibilityButtonController) {
             if (!prefs.getBoolean("use_nav", true)) return
             val now = System.currentTimeMillis()
-            if (now - lastNavClick < 500L) {          // double press = read the whole screen
+            if (!prefs.getBoolean("nav_double", false)) {
+                if (now - lastNavClick > 300L) { lastNavClick = now; onTap() }
+                return
+            }
+            if (now - lastNavClick < 500L) {          // double press = read the whole screen (optional)
                 lastNavClick = 0L
                 if (selecting) disarm()
                 tts?.stop()
@@ -415,8 +440,16 @@ class ReaderService : AccessibilityService() {
     // ---------------- reading ----------------
     // 1) the text data apps provide (instant)  2) OCR on a screenshot (games, images)
     private fun readAt(x: Float, y: Float) {
+        if (!readImages) {
+            val c = freshCache()
+            if (c != null) {          // snapshot is ready: answer instantly
+                val m = itemAt(c, x.toInt(), y.toInt()) ?: batteryAt(x, y)
+                if (m != null) speak(m) else toast("No text found there")
+                return
+            }
+        }
         Thread {
-            val m = if (!readImages) nodeTextAt(x.toInt(), y.toInt()) else null
+            val m = if (!readImages) (nodeTextAt(x.toInt(), y.toInt()) ?: batteryAt(x, y)) else null
             main.post {
                 if (m != null) speak(m)
                 else if (!readImages) toast("No text found there")
@@ -439,7 +472,8 @@ class ReaderService : AccessibilityService() {
 
     // Started shortly before the hold time ends, so the result is ready when the hold fires
     private fun prefetch() {
-        if (!readImages || ocrBusy || preOcr != null) return
+        if (!readImages) { if (freshCache() == null) refreshCache(); return }
+        if (ocrBusy || preOcr != null) return
         startOcr()
     }
 
@@ -507,6 +541,72 @@ class ReaderService : AccessibilityService() {
         return if (bd <= prefs.getInt("radius", 120).toFloat()) best else null
     }
 
+    // ---- fast lookup: a snapshot of every labelled item on screen, built in the background ----
+    private class Item(val rect: Rect, val label: String, val win: Int)
+    @Volatile private var cache: List<Item>? = null
+    @Volatile private var cacheAt = 0L
+    @Volatile private var cacheBuilding = false
+
+    private fun freshCache(): List<Item>? = if (System.currentTimeMillis() - cacheAt < 12000L) cache else null
+
+    private fun refreshCache() {
+        if (cacheBuilding) return
+        cacheBuilding = true
+        Thread {
+            try { val l = buildItems(null, null); cache = l; cacheAt = System.currentTimeMillis() }
+            catch (e: Exception) {}
+            finally { cacheBuilding = false }
+        }.start()
+    }
+
+    // px/py given = only look inside nodes that contain that point (much faster than the whole tree)
+    private fun buildItems(px: Int?, py: Int?): List<Item> {
+        val items = ArrayList<Item>()
+        var wi = 0
+        for (root in roots()) {
+            val w = wi
+            fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+                if (n == null || depth > 60 || !n.isVisibleToUser) return
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (px != null && py != null && !r.isEmpty && !r.contains(px, py)) return
+                val t = labelOf(n)
+                if (t.isNotBlank() && !r.isEmpty) items.add(Item(r, t, w))
+                for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+            }
+            walk(root, 0)
+            wi++
+        }
+        return items
+    }
+
+    private fun itemAt(items: List<Item>, x: Int, y: Int): String? {
+        var best: Item? = null
+        var bestArea = Long.MAX_VALUE
+        for (i in items) {
+            if (!i.rect.contains(x, y)) continue
+            val a = i.rect.width().toLong() * i.rect.height().toLong()
+            val b = best
+            if (b == null || i.win < b.win || (i.win == b.win && a < bestArea)) { best = i; bestArea = a }
+        }
+        return best?.label
+    }
+
+    // Battery level, for when the status bar battery has no readable text
+    private fun batteryAt(x: Float, y: Float): String? {
+        val d = resources.displayMetrics
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val sb = if (id > 0) resources.getDimensionPixelSize(id) else (28 * d.density).toInt()
+        if (y > sb + 8 * d.density || x < d.widthPixels * 0.4f) return null
+        val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+        val lvl = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val sc = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+        if (lvl < 0 || sc <= 0) return null
+        val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val chg = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+        return "Battery ${lvl * 100 / sc} percent" + if (chg) ", charging" else ""
+    }
+
     // All windows on screen (app, status bar with battery/clock, navigation bar, popups), top-most first
     private fun roots(): List<AccessibilityNodeInfo> {
         val out = ArrayList<AccessibilityNodeInfo>()
@@ -544,28 +644,8 @@ class ReaderService : AccessibilityService() {
     }
 
     // Text data from the apps' own accessibility info (what other screen readers use), all windows
-    private fun nodeTextAt(x: Int, y: Int): String? {
-        val r = Rect()
-        for (root in roots()) {
-            var best: String? = null
-            var bestArea = Long.MAX_VALUE
-            fun walk(n: AccessibilityNodeInfo?, depth: Int) {
-                if (n == null || depth > 60 || !n.isVisibleToUser) return
-                n.getBoundsInScreen(r)
-                if (r.contains(x, y)) {
-                    val t = labelOf(n)
-                    if (t.isNotBlank()) {
-                        val area = r.width().toLong() * r.height().toLong()
-                        if (area < bestArea) { bestArea = area; best = t }
-                    }
-                }
-                for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
-            }
-            walk(root, 0)
-            if (best != null) return best
-        }
-        return null
-    }
+    private fun nodeTextAt(x: Int, y: Int): String? =
+        itemAt(freshCache() ?: buildItems(x, y), x, y)
 
     private fun collectText(accept: (Rect) -> Boolean): String? {
         val items = ArrayList<Triple<Int, Int, String>>()
@@ -582,14 +662,27 @@ class ReaderService : AccessibilityService() {
         return items.map { it.third }.distinct().joinToString(". ")
     }
 
-    private fun allText(): String? = collectText { true }
+    private fun allText(): String? {
+        val items = buildItems(null, null)
+        if (items.isEmpty()) return null
+        return items.sortedWith(compareBy<Item>({ it.rect.top / 40 }, { it.rect.left }))
+            .map { it.label }.distinct().joinToString(". ")
+    }
 
     // Read everything inside a dragged area
     private fun readRect(area: Rect) {
         Thread {
-            val m = if (!readImages) collectText { area.contains(it.centerX(), it.centerY()) } else null
+            var m: String? = null
+            if (!readImages) {
+                val items = freshCache() ?: buildItems(null, null)
+                m = items.filter { Rect.intersects(it.rect, area) }
+                    .sortedWith(compareBy<Item>({ it.rect.top / 40 }, { it.rect.left }))
+                    .map { it.label }.distinct().joinToString(". ").ifBlank { null }
+                if (m == null) m = itemAt(items, area.centerX(), area.centerY())
+            }
+            val res = m
             main.post {
-                if (m != null) speak(m)
+                if (res != null) speak(res)
                 else if (!readImages) toast("No text found there")
                 else ocrRect(area)
             }
@@ -608,7 +701,7 @@ class ReaderService : AccessibilityService() {
         for (b in t.textBlocks) {
             for (l in b.lines) {
                 val bb = l.boundingBox ?: continue
-                if (area.contains(bb.centerX(), bb.centerY())) lines.add(Pair(bb, l.text))
+                if (Rect.intersects(area, bb)) lines.add(Pair(bb, l.text))
             }
         }
         if (lines.isEmpty()) { toast("No text found there"); return }
@@ -627,7 +720,30 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    // Is the app in front a game? (Android's game category, or an app you picked in Settings)
+    private fun isGame(pkg: String): Boolean {
+        val picked = prefs.getStringSet("game_pkgs", emptySet()) ?: emptySet()
+        if (pkg in picked) return true
+        return gameCat.getOrPut(pkg) {
+            try { packageManager.getApplicationInfo(pkg, 0).category == ApplicationInfo.CATEGORY_GAME } catch (e: Exception) { false }
+        }
+    }
+
+    private fun updateGame() {
+        if (!::btn.isInitialized) return
+        var pkg: String? = null
+        try {
+            for (w in windows) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) { pkg = w.root?.packageName?.toString(); if (pkg != null) break }
+            }
+        } catch (e: Exception) {}
+        val g = pkg != null && pkg != packageName && isGame(pkg)
+        if (g != inGame) { inGame = g; applyMode() }
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        if (e?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) updateGame()
+    }
     override fun onInterrupt() { tts?.stop() }
     override fun onDestroy() {
         try { accessibilityButtonController.unregisterAccessibilityButtonCallback(navCallback) } catch (e: Exception) {}

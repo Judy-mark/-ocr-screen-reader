@@ -149,6 +149,21 @@ class MainActivity : Activity() {
     private fun screen(root: LinearLayout) = setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(root) })
 
     private fun openAccessibility() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    private fun pickGames() {
+        val pm = packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { Pair(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
+            .distinctBy { it.first }.filter { it.first != packageName }.sortedBy { it.second.lowercase() }
+        val picked = (prefs.getStringSet("game_pkgs", emptySet()) ?: emptySet()).toMutableSet()
+        val checked = BooleanArray(apps.size) { apps[it].first in picked }
+        dialogBuilder().setTitle("Game apps")
+            .setMultiChoiceItems(apps.map { it.second }.toTypedArray(), checked) { _, i, on ->
+                if (on) picked.add(apps[i].first) else picked.remove(apps[i].first)
+            }
+            .setPositiveButton("Save") { _, _ -> prefs.edit().putStringSet("game_pkgs", picked).apply() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     private fun openAutostart() {
         val tries = listOf(
             Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
@@ -308,11 +323,18 @@ class MainActivity : Activity() {
         root.addView(button("Battery settings") { openBattery() })
         newCard(root).apply {
             addView(text("Select to speak", 17f, true, accent))
-            addView(text("1. Tap the speaker button 🔊 (you can drag it anywhere), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Only that is read.\n3. Long press the floating button, or double-press the navigation bar button, to read the whole screen.\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
+            addView(text("1. Tap the orange speaker button 🔊 (you can drag it anywhere; it shows by itself in games), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Everything the area touches is read.\n3. Long press the floating button to read the whole screen (the navigation bar double-press is optional in settings).\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
         }
         toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
             "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
-        toggle(root, "Show floating button", "show_float", true,
+        toggle(root, "Turn on OCR automatically in games", "auto_ocr_games", true,
+            "When a game is in front, Read images (OCR) is used automatically, because games usually give no text data. In other apps it follows the “Read images (OCR)” switch.")
+        toggle(root, "Double-press reads the whole screen", "nav_double", false,
+            "Off by default so an accidental double press does nothing extra. On: pressing the navigation bar button twice quickly reads everything on the screen.")
+        toggle(root, "Show floating button automatically in games", "auto_games", true,
+            "The floating button appears by itself when a game is in front, and hides in other apps (unless “Show floating button” below is on). Games are found by Android's game category plus the apps you choose here.")
+        root.addView(button("Choose game apps") { pickGames() })
+        toggle(root, "Show floating button", "show_float", false,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
         toggle(root, "Always-on hold to read (advanced)", "always_on", false,
             "Off by default. When on, the app watches every touch so you can rest a finger on text to read it. This can delay taps and swipes in games, so normally use the speaker button instead. With it on, the button only stops reading (long press = pause).")
@@ -335,7 +357,7 @@ class MainActivity : Activity() {
         root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides are swipes or a dragged area.", 13f, false, sub))
         slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
         root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
-        slider(root, "Button opacity", "opacity", 20, 100, 67) { "$it%" }
+        slider(root, "Button opacity", "opacity", 20, 100, 90) { "$it%" }
         slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
         slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
         slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }

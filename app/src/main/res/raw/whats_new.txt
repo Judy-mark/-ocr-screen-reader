@@ -1,3 +1,5 @@
+• OCR turns on automatically when a game is in front (switch in Settings).
+• Faster reading: the screen is read in the background when you tap the button, so the answer comes instantly. Dragging over text now reads everything the area touches. Tapping the battery reads the battery level. The floating button is bright orange and appears automatically in games (pick games in Settings). Double-press on the navigation bar button is now optional.
 • Reads the whole screen including the status bar (battery, clock) and unlabeled icons. Spamming a tap reads the text only once. A small slide still counts as a tap (adjustable). Separate switches for the navigation bar button and the floating button.
 • Main "Use OCR Screen Reader" switch at the top of Settings, and a "Keep it running" section (Autostart and battery shortcuts) to stop the service being killed when you close the app.
 • Select to speak now shows a yellow outline around the whole screen instead of a red tint, and speech uses the Accessibility volume.
