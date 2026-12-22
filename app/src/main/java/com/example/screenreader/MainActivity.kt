@@ -371,7 +371,7 @@ class MainActivity : Activity() {
     }
 
     // ---------- updates ----------
-    private val repo = "Judy-mark/ocr-screen-reader"
+    private val repo = "Judy-mark/-ocr-screen-reader"
     private var dlReceiver: BroadcastReceiver? = null
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
@@ -441,7 +441,12 @@ class MainActivity : Activity() {
                     else if (manual) toast("You have the latest version.")
                 }
             } catch (e: Exception) {
-                runOnUiThread { if (manual) toast("Could not check for updates. Check your internet and try again.") }
+                val why = when {
+                    (e.message ?: "").startsWith("HTTP 404") -> "No release found for $repo. Check the repository name, and that a build has published a release."
+                    (e.message ?: "").startsWith("HTTP") -> "GitHub answered ${e.message} for $repo."
+                    else -> "Could not reach GitHub (${e.javaClass.simpleName}). Check your internet."
+                }
+                runOnUiThread { if (manual) toast("Could not check for updates. $why") }
             }
         }.start()
     }
