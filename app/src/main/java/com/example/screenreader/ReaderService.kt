@@ -6,6 +6,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.Intent
+import android.media.AudioManager
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
@@ -48,6 +49,8 @@ class ReaderService : AccessibilityService() {
     private var btnBg: GradientDrawable? = null
     private val IDLE_COLOR = 0xFFFF6D00.toInt()      // bright orange, easy to see
     private val ARMED_COLOR = 0xFF00E676.toInt()     // bright green while waiting for your tap
+    private val OCR_COLOR = 0xFF2979FF.toInt()       // bright blue while OCR is on (in games)
+    private var checkedPkg: String? = null
     private var inGame = false
     private val gameCat = HashMap<String, Boolean>()
     private val prefs by lazy { getSharedPreferences("sr", Context.MODE_PRIVATE) }
@@ -89,8 +92,10 @@ class ReaderService : AccessibilityService() {
     private fun say(t: String) {
         val k = prefs.getInt("rate", 0)
         if (k > 0) tts?.setSpeechRate(0.4f + 0.1f * k)   // 0 = follow system
+        lastSpoke = System.currentTimeMillis()
         tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "sr")
     }
+    private var lastSpoke = 0L
     private var lastText = ""
     private var lastAt = 0L
     private fun speak(t: String) {
@@ -135,7 +140,7 @@ class ReaderService : AccessibilityService() {
         overlay.tint = selecting && !quiet
         overlay.invalidate()
         btn.text = if (!alwaysOn) (if (selecting) "👆" else "🔊") else if (paused) "⏸" else "⏹"
-        btnBg?.setColor(if (selecting) ARMED_COLOR else IDLE_COLOR)
+        btnBg?.setColor(if (selecting) ARMED_COLOR else if (readImages) OCR_COLOR else IDLE_COLOR)
         val show = prefs.getBoolean("show_float", false) || (prefs.getBoolean("auto_games", true) && inGame)
         btn.visibility = if (show) View.VISIBLE else View.GONE
     }
@@ -243,6 +248,8 @@ class ReaderService : AccessibilityService() {
             TYPE_ACCESSIBILITY_OVERLAY,
             FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_IN_SCREEN or FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT)
+        // Cover the whole screen, including the status bar / camera cutout area in portrait
+        olp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         wm.addView(overlay, olp)
 
         btn = TextView(this).apply {
@@ -542,7 +549,9 @@ class ReaderService : AccessibilityService() {
     }
 
     // ---- fast lookup: a snapshot of every labelled item on screen, built in the background ----
-    private class Item(val rect: Rect, val label: String, val win: Int)
+    // A "group" is a row/card the user can tap (for example a chat in Messenger): its texts are read together
+    private class Group(val rect: Rect, val label: String?)
+    private class Item(val rect: Rect, val label: String, val win: Int, val group: Group?, val self: Boolean)
     @Volatile private var cache: List<Item>? = null
     @Volatile private var cacheAt = 0L
     @Volatile private var cacheBuilding = false
@@ -565,21 +574,37 @@ class ReaderService : AccessibilityService() {
         var wi = 0
         for (root in roots()) {
             val w = wi
-            fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            fun walk(n: AccessibilityNodeInfo?, depth: Int, grp: Group?) {
                 if (n == null || depth > 60 || !n.isVisibleToUser) return
                 val r = Rect()
                 n.getBoundsInScreen(r)
-                if (px != null && py != null && !r.isEmpty && !r.contains(px, py)) return
+                if (grp == null && px != null && py != null && !r.isEmpty && !r.contains(px, py)) return
                 val t = labelOf(n)
-                if (t.isNotBlank() && !r.isEmpty) items.add(Item(r, t, w))
-                for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+                var g = grp
+                var self = false
+                if (g == null && depth > 0 && n.isClickable && n.childCount > 0) {
+                    g = Group(Rect(r), t.takeIf { it.isNotBlank() })
+                    self = true
+                }
+                if (t.isNotBlank() && !r.isEmpty) items.add(Item(r, t, w, g, self))
+                for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, g)
             }
-            walk(root, 0)
+            walk(root, 0, null)
             wi++
         }
         return items
     }
 
+    // Texts to speak, without repeating what a labelled row already says
+    private fun joinLabels(list: List<Item>): String {
+        val out = ArrayList<String>()
+        val src = list.filter { it.group?.label == null || it.self }
+            .sortedWith(compareBy<Item>({ it.rect.top / 30 }, { it.rect.left }))
+        for (i in src) if (out.none { it.contains(i.label, true) }) out.add(i.label)
+        return out.joinToString(". ")
+    }
+
+    // The item under the point, and if it is part of a tappable row, the whole row's text
     private fun itemAt(items: List<Item>, x: Int, y: Int): String? {
         var best: Item? = null
         var bestArea = Long.MAX_VALUE
@@ -589,7 +614,14 @@ class ReaderService : AccessibilityService() {
             val b = best
             if (b == null || i.win < b.win || (i.win == b.win && a < bestArea)) { best = i; bestArea = a }
         }
-        return best?.label
+        val hit = best ?: return null
+        val g = hit.group ?: return hit.label
+        g.label?.let { return it }
+        val d = resources.displayMetrics
+        val big = g.rect.width().toLong() * g.rect.height() > 0.5 * d.widthPixels * d.heightPixels
+        val members = items.filter { it.group === g }
+        if (big || members.size > 12) return hit.label
+        return joinLabels(members).ifBlank { hit.label }
     }
 
     // Battery level, for when the status bar battery has no readable text
@@ -614,7 +646,6 @@ class ReaderService : AccessibilityService() {
             for (w in windows) {
                 if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
                 val r = w.root ?: continue
-                if (r.packageName?.toString() == packageName) continue
                 out.add(r)
             }
         } catch (e: Exception) {}
@@ -665,8 +696,7 @@ class ReaderService : AccessibilityService() {
     private fun allText(): String? {
         val items = buildItems(null, null)
         if (items.isEmpty()) return null
-        return items.sortedWith(compareBy<Item>({ it.rect.top / 40 }, { it.rect.left }))
-            .map { it.label }.distinct().joinToString(". ")
+        return joinLabels(items).ifBlank { null }
     }
 
     // Read everything inside a dragged area
@@ -675,9 +705,7 @@ class ReaderService : AccessibilityService() {
             var m: String? = null
             if (!readImages) {
                 val items = freshCache() ?: buildItems(null, null)
-                m = items.filter { Rect.intersects(it.rect, area) }
-                    .sortedWith(compareBy<Item>({ it.rect.top / 40 }, { it.rect.left }))
-                    .map { it.label }.distinct().joinToString(". ").ifBlank { null }
+                m = joinLabels(items.filter { Rect.intersects(it.rect, area) }).ifBlank { null }
                 if (m == null) m = itemAt(items, area.centerX(), area.centerY())
             }
             val res = m
@@ -720,13 +748,53 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
-    // Is the app in front a game? (Android's game category, or an app you picked in Settings)
+    // Is the app in front a game? Android's game flag/category, apps you picked, or apps found automatically
+    @Suppress("DEPRECATION")
     private fun isGame(pkg: String): Boolean {
         val picked = prefs.getStringSet("game_pkgs", emptySet()) ?: emptySet()
         if (pkg in picked) return true
+        if (prefs.getBoolean("auto_detect", true) && pkg in (prefs.getStringSet("auto_found", emptySet()) ?: emptySet())) return true
         return gameCat.getOrPut(pkg) {
-            try { packageManager.getApplicationInfo(pkg, 0).category == ApplicationInfo.CATEGORY_GAME } catch (e: Exception) { false }
+            try {
+                val ai = packageManager.getApplicationInfo(pkg, 0)
+                ai.category == ApplicationInfo.CATEGORY_GAME || (ai.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+            } catch (e: Exception) { false }
         }
+    }
+
+    private fun homePkg(): String? = try {
+        packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)?.activityInfo?.packageName
+    } catch (e: Exception) { null }
+
+    // Apps that draw their own screen (most games) give almost no text data. Look once after the app opens.
+    private fun scheduleDetect(pkg: String) {
+        if (!prefs.getBoolean("auto_detect", true) || pkg == checkedPkg) return
+        if (pkg == "com.android.systemui" || pkg == homePkg() || pkg == packageName) return
+        checkedPkg = pkg
+        main.postDelayed({
+            Thread {
+                var count = 0
+                try {
+                    for (w in windows) {
+                        if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                        val r = w.root ?: continue
+                        if (r.packageName?.toString() != pkg) continue
+                        fun walk(n: AccessibilityNodeInfo?, d: Int) {
+                            if (n == null || d > 40 || count >= 4) return
+                            if (n.isVisibleToUser && labelOf(n).isNotBlank()) count++
+                            for (i in 0 until n.childCount) walk(n.getChild(i), d + 1)
+                        }
+                        walk(r, 0)
+                        break
+                    }
+                } catch (e: Exception) { return@Thread }
+                if (count <= 1) {
+                    val set = HashSet(prefs.getStringSet("auto_found", emptySet()) ?: emptySet())
+                    if (set.add(pkg)) prefs.edit().putStringSet("auto_found", set).apply()
+                    main.post { updateGame() }
+                }
+            }.start()
+        }, 2500L)
     }
 
     private fun updateGame() {
@@ -739,6 +807,23 @@ class ReaderService : AccessibilityService() {
         } catch (e: Exception) {}
         val g = pkg != null && pkg != packageName && isGame(pkg)
         if (g != inGame) { inGame = g; applyMode() }
+        if (pkg != null && !g) scheduleDetect(pkg)
+        if (pkg == null || g) checkedPkg = if (g) pkg else null
+    }
+
+    // While it is speaking, the volume keys change the speech (accessibility) volume
+    override fun onKeyEvent(e: KeyEvent): Boolean {
+        val k = e.keyCode
+        if ((k != KeyEvent.KEYCODE_VOLUME_UP && k != KeyEvent.KEYCODE_VOLUME_DOWN) || !prefs.getBoolean("vol_keys", true)) return false
+        val active = tts?.isSpeaking == true || System.currentTimeMillis() - lastSpoke < 5000L
+        if (!active) return false
+        if (e.action == KeyEvent.ACTION_DOWN) {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(AudioManager.STREAM_ACCESSIBILITY,
+                if (k == KeyEvent.KEYCODE_VOLUME_UP) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI)
+        }
+        return true
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {

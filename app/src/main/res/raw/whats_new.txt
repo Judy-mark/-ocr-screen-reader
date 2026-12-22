@@ -1,3 +1,6 @@
+• Reads the whole row you tap, like Select to Speak: for example a Messenger chat is read as the name, the message and the time together.
+• Speech volume slider (accessibility volume), and the volume keys change it while reading. Games are now detected automatically (apps with almost no text data), and the floating button turns blue when OCR is on.
+• The app now reads its own screens too, and the overlay covers the status bar in portrait, so tapping the battery reads it instead of scrolling the page up.
 • Update check now tells you why it failed, and uses the repository name Judy-mark/-ocr-screen-reader.
 • OCR turns on automatically when a game is in front (switch in Settings).
 • Faster reading: the screen is read in the background when you tap the button, so the answer comes instantly. Dragging over text now reads everything the area touches. Tapping the battery reads the battery level. The floating button is bright orange and appears automatically in games (pick games in Settings). Double-press on the navigation bar button is now optional.

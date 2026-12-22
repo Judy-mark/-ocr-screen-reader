@@ -12,6 +12,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -327,12 +328,38 @@ class MainActivity : Activity() {
         }
         toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
             "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
+        run {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val mx = am.getStreamMaxVolume(AudioManager.STREAM_ACCESSIBILITY)
+            val vc = newCard(root)
+            val tv = text("Speech volume (accessibility): ${am.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY)} / $mx", 15f, true)
+            val sb = SeekBar(this).apply {
+                max = mx; progress = am.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY)
+                progressTintList = ColorStateList.valueOf(accent)
+                thumbTintList = ColorStateList.valueOf(accent)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                        if (u) am.setStreamVolume(AudioManager.STREAM_ACCESSIBILITY, p, 0)
+                        tv.text = "Speech volume (accessibility): $p / $mx"
+                    }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            }
+            vc.addView(tv); vc.addView(sb)
+            vc.addView(text("This is the volume of the voice. It is separate from media volume.", 13f, false, sub))
+        }
+        toggle(root, "Volume keys change speech volume", "vol_keys", true,
+            "While the voice is speaking (and for a few seconds after), the phone's volume keys change the speech volume. At other times they work normally.")
+        toggle(root, "Auto-detect games", "auto_detect", true,
+            "Apps that draw their own screen and give almost no text data (most games) are found automatically a moment after they open. They then get the blue button and OCR, like the games you choose below.")
+        root.addView(button("Forget auto-detected games") { prefs.edit().remove("auto_found").apply(); toast("Cleared") })
         toggle(root, "Turn on OCR automatically in games", "auto_ocr_games", true,
             "When a game is in front, Read images (OCR) is used automatically, because games usually give no text data. In other apps it follows the “Read images (OCR)” switch.")
         toggle(root, "Double-press reads the whole screen", "nav_double", false,
             "Off by default so an accidental double press does nothing extra. On: pressing the navigation bar button twice quickly reads everything on the screen.")
         toggle(root, "Show floating button automatically in games", "auto_games", true,
-            "The floating button appears by itself when a game is in front, and hides in other apps (unless “Show floating button” below is on). Games are found by Android's game category plus the apps you choose here.")
+            "The floating button appears by itself (blue while OCR is on) when a game is in front, and hides in other apps (unless “Show floating button” below is on). Games are found by Android's game category plus the apps you choose here.")
         root.addView(button("Choose game apps") { pickGames() })
         toggle(root, "Show floating button", "show_float", false,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
