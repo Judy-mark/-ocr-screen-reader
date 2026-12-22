@@ -1,3 +1,4 @@
+• YouTube: the hidden video timer is no longer read.
 • Uses less battery and memory: OCR is loaded and run only when needed.
 • When an app gives no text where you tap or drag, OCR now tries to read it.
 • New cleaner settings with tabs: Home, Reading, Button, More. A tap that slightly misses the text now reads it instead of beeping.

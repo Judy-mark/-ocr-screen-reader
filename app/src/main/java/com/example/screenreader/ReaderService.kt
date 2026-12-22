@@ -603,6 +603,7 @@ class ReaderService : AccessibilityService() {
             val w = wi
             // status bar / Control Center: their icon names count as real text, even in OCR mode
             val system = root.packageName?.contains("systemui") == true
+            val youtube = root.packageName?.contains("youtube") == true
             fun walk(n: AccessibilityNodeInfo?, depth: Int, grp: Group?) {
                 if (n == null || depth > 100 || !n.isVisibleToUser) return
                 val r = Rect()
@@ -616,6 +617,12 @@ class ReaderService : AccessibilityService() {
                 if (g == null && depth > 0 && n.isClickable && n.childCount > 0 && !panel) {
                     g = Group(Rect(r), t.takeIf { it.isNotBlank() })
                     self = true
+                }
+                // YouTube keeps the hidden player timer and seek bar in its data: leave those to OCR,
+                // which only sees what is really on the screen
+                if (youtube && (n.rangeInfo != null || isTimer(t))) {
+                    for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, g)
+                    return
                 }
                 val name = t.ifBlank { fallbackName(n, r) }
                 val panelTitle = panel && n.childCount > 0 && n.text.isNullOrBlank() && hasText(n, 0)
@@ -682,6 +689,11 @@ class ReaderService : AccessibilityService() {
         val i = items.filter { !it.label.startsWith("Unlabeled") }.minByOrNull { dist(it.rect) } ?: return null
         return if (dist(i.rect) <= 32 * resources.displayMetrics.density) i.label else null
     }
+
+    // "1:23", "1:23 / 4:56" or "1 minute 23 seconds of 4 minutes"
+    private fun isTimer(t: String) =
+        t.matches(Regex("[-0-9:/ ]*[0-9]:[0-9]{2}[-0-9:/ ]*")) ||
+        t.matches(Regex("(?i)(([0-9]+ (hours?|minutes?|seconds?)|of)[ ,]*)+"))
 
     // Battery level, for when the status bar battery has no readable text
     private fun batteryAt(x: Float, y: Float): String? {
