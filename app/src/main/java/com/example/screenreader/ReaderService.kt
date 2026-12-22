@@ -95,7 +95,16 @@ class ReaderService : AccessibilityService() {
         val k = prefs.getInt("rate", 0)
         if (k > 0) tts?.setSpeechRate(0.4f + 0.1f * k)   // 0 = follow system
         lastSpoke = System.currentTimeMillis()
-        tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "sr")
+        var rest = t
+        var mode = TextToSpeech.QUEUE_FLUSH
+        val max = TextToSpeech.getMaxSpeechInputLength() - 1
+        while (rest.isNotEmpty()) {
+            var cut = rest.length
+            if (cut > max) cut = rest.lastIndexOf(' ', max).takeIf { it > 0 } ?: max
+            tts?.speak(rest.substring(0, cut), mode, null, "sr")
+            rest = rest.substring(cut).trimStart()
+            mode = TextToSpeech.QUEUE_ADD
+        }
     }
     private var lastSpoke = 0L
     private var lastText = ""
@@ -594,7 +603,7 @@ class ReaderService : AccessibilityService() {
             // status bar / Control Center: their icon names count as real text, even in OCR mode
             val system = root.packageName?.contains("systemui") == true
             fun walk(n: AccessibilityNodeInfo?, depth: Int, grp: Group?) {
-                if (n == null || depth > 60 || !n.isVisibleToUser) return
+                if (n == null || depth > 100 || !n.isVisibleToUser) return
                 val r = Rect()
                 n.getBoundsInScreen(r)
                 if (grp == null && px != null && py != null && !r.isEmpty && !r.contains(px, py)) return
@@ -608,7 +617,7 @@ class ReaderService : AccessibilityService() {
                     self = true
                 }
                 val name = t.ifBlank { fallbackName(n, r) }
-                val panelTitle = panel && n.childCount > 0
+                val panelTitle = panel && n.childCount > 0 && n.text.isNullOrBlank() && hasText(n, 0)
                 val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
                 val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else (28 * dm.density).toInt()
                 val statusIcon = system && t.isBlank() && r.bottom <= sbH + 8 * dm.density
@@ -640,7 +649,7 @@ class ReaderService : AccessibilityService() {
             val b = best
             if (b == null || i.win < b.win || (i.win == b.win && a < bestArea)) { best = i; bestArea = a }
         }
-        val hit = best ?: return null
+        val hit = best ?: return buttonAt(items, x, y)
         val g = hit.group ?: return hit.label
         // apps: only the tapped text, unless "Read the whole row" is on
         if (!hit.system && !prefs.getBoolean("whole_row", false))
@@ -655,6 +664,15 @@ class ReaderService : AccessibilityService() {
         val members = items.filter { it.group === g }
         if (big || members.size > 12) return hit.label
         return joinLabels(members).ifBlank { hit.label }
+    }
+
+    // No text right under the finger, but inside a button or small row: read what that button says
+    private fun buttonAt(items: List<Item>, x: Int, y: Int): String? {
+        val g = items.mapNotNull { it.group }.filter { it.rect.contains(x, y) }
+            .minByOrNull { it.rect.width().toLong() * it.rect.height() } ?: return null
+        g.label?.let { return it }
+        val members = items.filter { it.group === g }
+        return if (members.size <= 3) joinLabels(members).ifBlank { null } else null
     }
 
     // Battery level, for when the status bar battery has no readable text
@@ -899,6 +917,9 @@ class ReaderService : AccessibilityService() {
     // While it is speaking, the volume keys change the speech (accessibility) volume
     override fun onKeyEvent(e: KeyEvent): Boolean {
         val k = e.keyCode
+        // remember typing on a real (physical) keyboard
+        if (e.device?.isVirtual == false && (e.isPrintingKey || k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_DEL))
+            lastHardKey = System.currentTimeMillis()
         if ((k != KeyEvent.KEYCODE_VOLUME_UP && k != KeyEvent.KEYCODE_VOLUME_DOWN) || !prefs.getBoolean("vol_keys", true)) return false
         val active = tts?.isSpeaking == true || System.currentTimeMillis() - lastSpoke < 5000L
         if (!active) return false
@@ -913,6 +934,33 @@ class ReaderService : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         if (e?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) updateGame()
+        if (e?.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) speakTyping(e)
+    }
+
+    private var lastHardKey = 0L
+
+    // Says each typed letter, the finished word after a space or punctuation, and a deleted letter
+    private fun speakTyping(e: AccessibilityEvent) {
+        val hard = System.currentTimeMillis() - lastHardKey < 700L
+        if (!prefs.getBoolean(if (hard) "speak_hard_keys" else "speak_soft_keys", false) || !ready) return
+        if (e.source?.isEditable != true && e.className?.toString()?.endsWith("EditText") != true) return
+        if (e.isPassword) { if (e.addedCount > 0) say("dot"); return }
+        val text = e.text.joinToString("")
+        val before = e.beforeText?.toString() ?: ""
+        val from = e.fromIndex
+        if (from < 0 || e.addedCount < 0 || e.removedCount < 0 ||
+            from + e.addedCount > text.length || from + e.removedCount > before.length) return
+        val added = text.substring(from, from + e.addedCount)
+        val removed = before.substring(from, from + e.removedCount)
+        val same = added.commonPrefixWith(removed).length
+        val fresh = added.substring(same)
+        if (fresh.isEmpty()) {
+            val gone = removed.substring(same)
+            if (gone.length == 1) say(if (gone == " ") "space deleted" else "$gone deleted")
+        } else if (fresh.all { !it.isLetterOrDigit() }) {
+            val word = text.substring(0, from + same).takeLastWhile { !it.isWhitespace() }
+            say(word.ifBlank { if (fresh == " ") "space" else fresh })
+        } else say(fresh)
     }
     override fun onInterrupt() { tts?.stop() }
     override fun onDestroy() {
