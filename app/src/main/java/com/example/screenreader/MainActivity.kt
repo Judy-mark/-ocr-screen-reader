@@ -370,6 +370,8 @@ class MainActivity : Activity() {
                 startActivityForResult(mpm.createScreenCaptureIntent(), 77)
             } else stopService(Intent(this, CaptureService::class.java))
         }
+        toggle(root, "Read the whole row", "whole_row", false,
+            "Off: reads only the text you tap, for example just the comment. On: reads everything in the row, such as the name, message and time.")
         toggle(root, "Read images (OCR)", "read_images", false,
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
         slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }

@@ -609,7 +609,10 @@ class ReaderService : AccessibilityService() {
                 }
                 val name = t.ifBlank { fallbackName(n, r) }
                 val panelTitle = panel && n.childCount > 0
-                if (name.isNotBlank() && !r.isEmpty && !panelTitle) items.add(Item(r, name, w, g, self, t.isBlank() && !system, system))
+                val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
+                val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else (28 * dm.density).toInt()
+                val statusIcon = system && t.isBlank() && r.bottom <= sbH + 8 * dm.density
+                if (name.isNotBlank() && !r.isEmpty && !panelTitle && !statusIcon) items.add(Item(r, name, w, g, self, t.isBlank() && !system, system))
                 for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, g)
             }
             walk(root, 0, null)
@@ -621,7 +624,7 @@ class ReaderService : AccessibilityService() {
     // Texts to speak, without repeating what a labelled row already says
     private fun joinLabels(list: List<Item>): String {
         val out = ArrayList<String>()
-        val src = list.filter { (it.group?.label == null || it.self) && it.label != "Unlabeled icon" }
+        val src = list.filter { (it.group?.label == null || it.self) && !it.label.startsWith("Unlabeled") }
             .sortedWith(compareBy<Item>({ it.rect.top / 30 }, { it.rect.left }))
         for (i in src) if (out.none { it.contains(i.label, true) }) out.add(i.label)
         return out.joinToString(". ")
@@ -639,6 +642,9 @@ class ReaderService : AccessibilityService() {
         }
         val hit = best ?: return null
         val g = hit.group ?: return hit.label
+        // apps: only the tapped text, unless "Read the whole row" is on
+        if (!hit.system && !prefs.getBoolean("whole_row", false))
+            return if (hit.label.startsWith("Unlabeled")) g.label ?: hit.label else hit.label
         g.label?.let { label ->
             if (!hit.system) return label
             val inside = items.filter { it.group === g && !it.self && !it.generic }.map { it.label }
@@ -684,7 +690,9 @@ class ReaderService : AccessibilityService() {
     private fun labelOf(n: AccessibilityNodeInfo): String {
         val parts = ArrayList<String>()
         n.text?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-        n.contentDescription?.toString()?.takeIf { it.isNotBlank() && !parts.contains(it) }?.let { parts.add(it) }
+        // like Select to Speak: in apps, visible text wins over the longer description (which often repeats the name)
+        if (parts.isEmpty() || n.packageName?.contains("systemui") == true)
+            n.contentDescription?.toString()?.takeIf { it.isNotBlank() && !parts.contains(it) }?.let { parts.add(it) }
         if (parts.isEmpty()) n.tooltipText?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         if (parts.isEmpty()) n.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         if (parts.isEmpty()) return ""
@@ -710,8 +718,7 @@ class ReaderService : AccessibilityService() {
         if (hasText(n, 0)) return ""                 // its children are read instead
         val d = resources.displayMetrics
         if (r.width().toLong() * r.height() > d.widthPixels.toLong() * d.heightPixels / 4) return ""
-        val small = r.width() <= 96 * d.density && r.height() <= 96 * d.density
-        val name = idName(n) ?: if (!control) { if (icon && small) "Unlabeled icon" else null }
+        val name = idName(n) ?: if (!control) null
             else if (n.rangeInfo != null) "Slider" else "Unlabeled button"
         return listOfNotNull(name, stateOf(n)).joinToString(", ")
     }
