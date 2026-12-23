@@ -11,13 +11,6 @@ public final class SherpaVoice {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile int ticket = 0;
     private volatile boolean speaking = false;
-    private static OfflineTts tts;
-
-    static synchronized GeneratedAudio generate(Context c, String text, float speed) {
-        if (tts == null) load(dir(c));
-        return tts.generate(text, 0, speed);
-    }
-
     /** "tgl" (Tagalog), "amy" (English, female) or "ryan" (English, male) */
     public static String current(Context c) {
         return c.getSharedPreferences("sr", Context.MODE_PRIVATE).getString("builtin_voice", "tgl");
