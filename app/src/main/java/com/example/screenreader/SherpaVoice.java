@@ -11,6 +11,38 @@ public final class SherpaVoice {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile int ticket = 0;
     private volatile boolean speaking = false;
+    /** id, name, download size in MB */
+    static final String[][] VOICES = {
+        {"tgl", "🇵🇭 Tagalog • MMS", "115"},
+        {"amy", "🇺🇸 English (US) • Amy, female", "64"},
+        {"ryan", "🇺🇸 English (US) • Ryan, male", "64"},
+        {"en_US-lessac-low", "🇺🇸 English (US) • Lessac, female", "64"},
+        {"en_US-kathleen-low", "🇺🇸 English (US) • Kathleen, female", "64"},
+        {"en_GB-alan-low", "🇬🇧 English (UK) • Alan, male", "64"},
+        {"en_GB-southern_english_female-low", "🇬🇧 English (UK) • Southern, female", "64"},
+        {"es_ES-davefx-medium", "🇪🇸 Spanish • DaveFX", "64"},
+        {"es_MX-ald-medium", "🇲🇽 Spanish • Ald", "64"},
+        {"fr_FR-siwis-low", "🇫🇷 French • Siwis", "26"},
+        {"de_DE-thorsten-low", "🇩🇪 German • Thorsten", "64"},
+        {"it_IT-riccardo-x_low", "🇮🇹 Italian • Riccardo", "26"},
+        {"pt_BR-faber-medium", "🇧🇷 Portuguese • Faber", "64"},
+        {"ru_RU-irina-medium", "🇷🇺 Russian • Irina", "64"},
+        {"ar_JO-kareem-medium", "🇯🇴 Arabic • Kareem", "64"},
+        {"zh_CN-huayan-medium", "🇨🇳 Chinese • Huayan", "64"},
+        {"vi_VN-vais1000-medium", "🇻🇳 Vietnamese • VAIS", "64"},
+        {"id_ID-news_tts-medium", "🇮🇩 Indonesian • News", "64"},
+        {"hi_IN-pratham-medium", "🇮🇳 Hindi • Pratham", "64"},
+        {"pl_PL-gosia-medium", "🇵🇱 Polish • Gosia", "64"},
+        {"tr_TR-dfki-medium", "🇹🇷 Turkish • DFKI", "64"},
+        {"uk_UA-lada-x_low", "🇺🇦 Ukrainian • Lada", "26"},
+        {"sv_SE-nst-medium", "🇸🇪 Swedish • NST", "64"},
+    };
+
+    /** Name of the Piper package ("amy" and "ryan" are short ids kept from older versions) */
+    static String piper(String voice) {
+        return voice.equals("amy") || voice.equals("ryan") ? "en_US-" + voice + "-low" : voice;
+    }
+
     /** "tgl" (Tagalog), "amy" (English, female) or "ryan" (English, male) */
     public static String current(Context c) {
         return c.getSharedPreferences("sr", Context.MODE_PRIVATE).getString("builtin_voice", "tgl");
@@ -19,7 +51,7 @@ public final class SherpaVoice {
     public static File dir(Context c, String voice) { return new File(c.getFilesDir(), "voice-" + voice); }
 
     public static File model(Context c, String voice) {
-        return new File(dir(c, voice), voice.equals("tgl") ? "model.onnx" : "en_US-" + voice + "-low.onnx");
+        return new File(dir(c, voice), voice.equals("tgl") ? "model.onnx" : piper(voice) + ".onnx");
     }
 
     public static boolean isDownloaded(Context c, String voice) {
@@ -59,7 +91,9 @@ public final class SherpaVoice {
             tts = null;
             load(c, voice);
         }
-        return tts.generate(sayEmoji(text, voice.equals("tgl")), 0, speed);
+        boolean english = voice.equals("amy") || voice.equals("ryan") || voice.startsWith("en_");
+        if (voice.equals("tgl") || english) text = sayEmoji(text, voice.equals("tgl"));
+        return tts.generate(text, 0, speed);
     }
 
     public boolean isSpeaking() { return speaking; }

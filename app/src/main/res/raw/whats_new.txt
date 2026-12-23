@@ -1,1 +1,1 @@
-• Gamepad cursor now uses the left stick and can go much faster.
+• Voices now show a flag and a name.

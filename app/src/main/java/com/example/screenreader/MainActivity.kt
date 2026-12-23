@@ -53,7 +53,10 @@ class MainActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         prefs = getSharedPreferences("sr", Context.MODE_PRIVATE)
-        gaming = prefs.getBoolean("dark", true)
+        gaming = if (prefs.getBoolean("theme_system", false))
+            resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        else prefs.getBoolean("dark", true)
         if (gaming) {
             bg = 0xFF0A0A10.toInt(); cardBg = 0xFF16161F.toInt(); accent = 0xFFE5173F.toInt()
             edge = 0xFF5A0F1E.toInt(); tx = 0xFFF4F4F8.toInt(); sub = 0xFF9C9CB0.toInt()
@@ -261,7 +264,7 @@ class MainActivity : Activity() {
             trackTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf((accent and 0xFFFFFF) or 0x66000000, 0x55888899))
             setOnCheckedChangeListener { _, v ->
                 prefs.edit().putBoolean(key, v).apply()
-                if (key == "dark") recreate()
+                if (key == "dark" || key == "theme_system") recreate()
                 onChange?.invoke(v)
             }
         })
@@ -289,7 +292,7 @@ class MainActivity : Activity() {
     }
 
     // ---------- built-in voice ----------
-    private fun downloadVoice(voice: String, b: Button, done: () -> Unit) {
+    private fun downloadVoice(voice: String, b: Button, bar: ProgressBar, done: () -> Unit) {
         b.isEnabled = false
         Thread {
             val dir = SherpaVoice.dir(this, voice).apply { mkdirs() }
@@ -297,7 +300,24 @@ class MainActivity : Activity() {
                 val con = java.net.URL(url).openConnection() as java.net.HttpURLConnection
                 con.connectTimeout = 15000; con.readTimeout = 30000
                 if (con.responseCode != 200) throw java.io.IOException("server said ${con.responseCode}")
-                return con.inputStream
+                val total = con.contentLengthLong
+                return object : java.io.FilterInputStream(con.inputStream) {
+                    var got = 0L
+                    var shown = -1L
+                    fun count(n: Int): Int {
+                        if (n > 0 && total > 0) {
+                            got += n
+                            val pct = got * 100 / total
+                            if (pct != shown) {
+                                shown = pct
+                                runOnUiThread { bar.visibility = View.VISIBLE; bar.progress = pct.toInt(); b.text = "Downloading… $pct%" }
+                            }
+                        }
+                        return n
+                    }
+                    override fun read(): Int { val c = super.read(); if (c >= 0) count(1); return c }
+                    override fun read(buf: ByteArray, off: Int, len: Int): Int = count(super.read(buf, off, len))
+                }
             }
             // writes to a temporary file first, so a broken download is never used
             fun save(input: java.io.InputStream, file: java.io.File) {
@@ -313,7 +333,7 @@ class MainActivity : Activity() {
                     for (name in listOf("tokens.txt", "model.onnx"))
                         open(base + name).use { save(it, java.io.File(dir, name)) }
                 } else {
-                    val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-$voice-low.tar.bz2"
+                    val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-${SherpaVoice.piper(voice)}.tar.bz2"
                     open(url).use { raw ->
                         val tar = TarArchiveInputStream(BZip2CompressorInputStream(raw.buffered()))
                         while (true) {
@@ -329,6 +349,7 @@ class MainActivity : Activity() {
             } catch (e: Exception) { e.message ?: "error" }
             runOnUiThread {
                 b.isEnabled = true
+                bar.visibility = View.GONE
                 if (error == null) done() else b.text = "Failed ($error). Tap to retry"
             }
         }.start()
@@ -341,7 +362,7 @@ class MainActivity : Activity() {
     private fun tab(root: LinearLayout, n: Int) = root.addView(View(this).apply { tag = n })
 
     private fun tabbed(root: LinearLayout) {
-        val names = listOf("Home", "Reading", "Button", "More")
+        val names = listOf("Home", "Reading", "Button", "TTS", "More")
         val pages = names.map { page().apply { setPadding(dp(16), 0, dp(16), dp(24)) } }
         val head = page().apply { setPadding(dp(16), dp(12), dp(16), dp(8)) }
         val children = (0 until root.childCount).map { root.getChildAt(it) }
@@ -470,28 +491,6 @@ class MainActivity : Activity() {
             "Says each letter you type, then the word after a space. Passwords are read as “dot”.")
         toggle(root, "Speak typing: physical keyboard", "speak_hard_keys", false,
             "The same, for a USB or Bluetooth keyboard.")
-        toggle(root, "Use built-in voice (test)", "builtin_tts", false,
-            "Uses the app's own offline voice after you download one below. The Tagalog voice may skip numbers and read English badly. Typing still uses the phone's voice. The Tagalog model is for non-commercial use only.")
-        newCard(root).apply {
-            addView(text("Built-in voice (tap to download and use)", 15f, true))
-            val names = listOf("tgl" to "Tagalog", "amy" to "English, female", "ryan" to "English, male")
-            val buttons = ArrayList<Button>()
-            fun refresh() = names.forEachIndexed { i, (id, label) ->
-                val used = SherpaVoice.current(this@MainActivity) == id && SherpaVoice.isDownloaded(this@MainActivity, id)
-                buttons[i].text = if (used) "✓ $label" else if (SherpaVoice.isDownloaded(this@MainActivity, id)) label
-                    else "$label (download ${if (id == "tgl") "115" else "65"} MB)"
-            }
-            names.forEach { (id, _) ->
-                lateinit var b: Button
-                b = button("") {
-                    if (SherpaVoice.isDownloaded(this@MainActivity, id)) {
-                        prefs.edit().putString("builtin_voice", id).apply(); refresh()
-                    } else downloadVoice(id, b) { prefs.edit().putString("builtin_voice", id).apply(); refresh() }
-                }
-                buttons.add(b); addView(b)
-            }
-            refresh()
-        }
         toggle(root, "Read images (OCR)", "read_images", false,
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
         slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
@@ -503,9 +502,40 @@ class MainActivity : Activity() {
             "Hold Select, then press X for the cursor, Y to read the whole screen, B to stop. Left stick moves the cursor, A reads.")
         slider(root, "Cursor speed (gamepad and keyboard)", "stick_speed", 1, 30, 10) { "$it" }
         tab(root, 1)
-        slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
         slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
         tab(root, 3)
+        toggle(root, "Filipino voice (Google)", "google_fil", false,
+            "Reads with Google's Filipino voice, whatever the phone's preferred engine is. Needs Speech Services by Google with Filipino downloaded. Overrides the built-in voice.")
+        slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
+        toggle(root, "Use built-in voice (test)", "builtin_tts", false,
+            "Uses the app's own offline voice after you download one below. The Tagalog voice may skip numbers and read English badly. Typing still uses the phone's voice. The Tagalog model is for non-commercial use only.")
+        newCard(root).apply {
+            addView(text("Built-in voices", 15f, true))
+            val now = text("", 13f, false, sub)
+            fun refresh() {
+                val id = SherpaVoice.current(this@MainActivity)
+                val name = SherpaVoice.VOICES.firstOrNull { it[0] == id }?.get(1) ?: id
+                now.text = if (SherpaVoice.isDownloaded(this@MainActivity, id)) "Current: $name" else "No voice downloaded yet"
+            }
+            val bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal)
+                .apply { max = 100; visibility = View.GONE }
+            lateinit var b: Button
+            b = button("Choose language and voice") {
+                val items = SherpaVoice.VOICES.map {
+                    if (SherpaVoice.isDownloaded(this@MainActivity, it[0])) "✓ ${it[1]}" else "${it[1]}  •  ${it[2]} MB"
+                }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity).setTitle("Tap to download or use")
+                    .setItems(items) { _, i ->
+                        val id = SherpaVoice.VOICES[i][0]
+                        val use = { prefs.edit().putString("builtin_voice", id).apply(); b.text = "Choose language and voice"; refresh() }
+                        if (SherpaVoice.isDownloaded(this@MainActivity, id)) use() else downloadVoice(id, b, bar, use)
+                    }.show()
+            }
+            addView(now); addView(b); addView(bar)
+            refresh()
+        }
+        tab(root, 4)
+        toggle(root, "Follow device theme", "theme_system", false, "Dark or light, the same as the phone. Overrides the switch below.")
         toggle(root, "Gaming theme (dark)", "dark", true, "Off = light theme.")
         toggle(root, "Check for updates automatically", "auto_update", true,
             "When you open the app, it checks once in a while for a new version and shows what is new. Only the version number is requested.")

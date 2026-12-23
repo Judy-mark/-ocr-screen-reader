@@ -66,7 +66,7 @@ class ReaderService : AccessibilityService() {
     private var selY = 0f
     private val selectTimeout = Runnable { disarm() }
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-        main.post { applyEvents(); updateGame(); applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
+        main.post { applyEvents(); updateGame(); applyMode(); applyStyle(); if (key == "google_fil" || (key == "rate" && p.getInt("rate", 0) == 0)) initTts() }
     }
 
     // ---------------- TTS (follows the system default engine) ----------------
@@ -74,7 +74,9 @@ class ReaderService : AccessibilityService() {
     private var engine: String? = null
     private var ready = false
     private var pending: String? = null
-    private fun curEngine(): String? = Settings.Secure.getString(contentResolver, "tts_default_synth")
+    private fun curEngine(): String? =
+        if (prefs.getBoolean("google_fil", false)) "com.google.android.tts"
+        else Settings.Secure.getString(contentResolver, "tts_default_synth")
     private fun initTts() {
         ready = false
         engine = curEngine()
@@ -86,6 +88,9 @@ class ReaderService : AccessibilityService() {
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build())
+                if (prefs.getBoolean("google_fil", false) &&
+                    (tts?.setLanguage(java.util.Locale("fil", "PH")) ?: -1) < TextToSpeech.LANG_AVAILABLE)
+                    toast("Download the Filipino voice in Speech Services by Google")
                 ready = true
                 pending?.let { say(it) }; pending = null
             } else toast("TTS error: check your Text-to-speech settings")
@@ -101,7 +106,7 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun say(t: String) {
-        if (prefs.getBoolean("builtin_tts", false) && SherpaVoice.isDownloaded(this)) {
+        if (prefs.getBoolean("builtin_tts", false) && !prefs.getBoolean("google_fil", false) && SherpaVoice.isDownloaded(this)) {
             tts?.stop()
             lastSpoke = System.currentTimeMillis()
             val k = prefs.getInt("rate", 0)
