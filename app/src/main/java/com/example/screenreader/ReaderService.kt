@@ -1035,9 +1035,8 @@ class ReaderService : AccessibilityService() {
 
     private fun onStick(m: MotionEvent): Boolean {
         if (!padMode || !m.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) return false
-        val z = m.device?.getMotionRange(MotionEvent.AXIS_Z) != null     // right stick: Z/RZ, or RX/RY
-        val x = m.getAxisValue(if (z) MotionEvent.AXIS_Z else MotionEvent.AXIS_RX)
-        val y = m.getAxisValue(if (z) MotionEvent.AXIS_RZ else MotionEvent.AXIS_RY)
+        val x = m.getAxisValue(MotionEvent.AXIS_X)          // left stick
+        val y = m.getAxisValue(MotionEvent.AXIS_Y)
         val move = Math.hypot(x.toDouble(), y.toDouble()) > 0.2          // ignore stick drift
         stickX = if (move) x else 0f
         stickY = if (move) y else 0f
@@ -1049,7 +1048,7 @@ class ReaderService : AccessibilityService() {
     private val stickTick = object : Runnable {
         override fun run() {
             if (!padMode || (stickX == 0f && stickY == 0f)) return
-            val step = prefs.getInt("stick_speed", 5) * 1.5f * resources.displayMetrics.density
+            val step = prefs.getInt("stick_speed", 10) * 1.5f * resources.displayMetrics.density
             moveCursor(stickX * step, stickY * step)
             main.postDelayed(this, 16L)
         }
@@ -1059,7 +1058,7 @@ class ReaderService : AccessibilityService() {
     private fun cursorKey(e: KeyEvent): Boolean {
         if (!padMode) return false
         val down = e.action == KeyEvent.ACTION_DOWN
-        val step = prefs.getInt("stick_speed", 5) * 4f * resources.displayMetrics.density
+        val step = prefs.getInt("stick_speed", 10) * 4f * resources.displayMetrics.density
         when (e.keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT -> if (down) moveCursor(-step, 0f)
             KeyEvent.KEYCODE_DPAD_RIGHT -> if (down) moveCursor(step, 0f)

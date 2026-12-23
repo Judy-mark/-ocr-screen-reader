@@ -1,2 +1,1 @@
-• Built-in voices: Tagalog, English female and English male.
-• Common emoji are spoken by the built-in voice.
+• Gamepad cursor now uses the left stick and can go much faster.

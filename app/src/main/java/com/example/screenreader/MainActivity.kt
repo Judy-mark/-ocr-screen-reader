@@ -500,8 +500,8 @@ class MainActivity : Activity() {
         slider(root, "Button opacity", "opacity", 20, 100, 90) { "$it%" }
         slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
         toggle(root, "Gamepad controls", "gamepad", false,
-            "Hold Select, then press X for the cursor, Y to read the whole screen, B to stop. Right stick moves the cursor, A reads.")
-        slider(root, "Cursor speed (gamepad and keyboard)", "stick_speed", 1, 10, 5) { "$it" }
+            "Hold Select, then press X for the cursor, Y to read the whole screen, B to stop. Left stick moves the cursor, A reads.")
+        slider(root, "Cursor speed (gamepad and keyboard)", "stick_speed", 1, 30, 10) { "$it" }
         tab(root, 1)
         slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
         slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
