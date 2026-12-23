@@ -91,7 +91,25 @@ class ReaderService : AccessibilityService() {
             } else toast("TTS error: check your Text-to-speech settings")
         }, engine)
     }
+    private val voice by lazy { SherpaVoice() }
+
+    private fun isTalking() = tts?.isSpeaking == true || (prefs.getBoolean("builtin_tts", false) && voice.isSpeaking)
+
+    private fun stopSpeech() {
+        tts?.stop()
+        if (prefs.getBoolean("builtin_tts", false)) voice.stop()
+    }
+
     private fun say(t: String) {
+        if (prefs.getBoolean("builtin_tts", false) && SherpaVoice.isDownloaded(this)) {
+            tts?.stop()
+            lastSpoke = System.currentTimeMillis()
+            val k = prefs.getInt("rate", 0)
+            voice.speak(this, t, if (k > 0) 0.4f + 0.1f * k else 1f, Runnable { main.post { sayWithPhone(t) } })
+        } else sayWithPhone(t)
+    }
+
+    private fun sayWithPhone(t: String) {
         val k = prefs.getInt("rate", 0)
         if (k > 0) tts?.setSpeechRate(0.4f + 0.1f * k)   // 0 = follow system
         lastSpoke = System.currentTimeMillis()
@@ -112,7 +130,7 @@ class ReaderService : AccessibilityService() {
     private fun speak(t: String) {
         // Spamming taps on the same text reads it only once
         val now = System.currentTimeMillis()
-        if (t == lastText && (tts?.isSpeaking == true || now - lastAt < 1500L)) return
+        if (t == lastText && (isTalking() || now - lastAt < 1500L)) return
         lastText = t; lastAt = now
         if (curEngine() != engine) { pending = t; initTts() }
         else if (!ready) pending = t
@@ -328,7 +346,7 @@ class ReaderService : AccessibilityService() {
             if (now - lastNavClick < 500L) {          // double press = read the whole screen (optional)
                 lastNavClick = 0L
                 if (selecting) disarm()
-                tts?.stop()
+                stopSpeech()
                 readWhole()
             } else {
                 lastNavClick = now
@@ -376,7 +394,7 @@ class ReaderService : AccessibilityService() {
             replay(sx, sy, ex, ey, (dur / prefs.getInt("swipe_speed", 3)).coerceAtLeast(30L))
             return
         }
-        if (read) readAt(sx, sy) else tts?.stop()   // reading never waits for the tap
+        if (read) readAt(sx, sy) else stopSpeech()   // reading never waits for the tap
         replay(sx, sy, sx, sy, dur)
     }
 
@@ -441,7 +459,7 @@ class ReaderService : AccessibilityService() {
 
     // ---------------- floating button ----------------
     private fun onTap() {
-        if (tts?.isSpeaking == true) { tts?.stop(); return }
+        if (isTalking()) { stopSpeech(); return }
         if (alwaysOn) return                     // always-on: the button only stops reading
         if (selecting) disarm() else arm()
     }
@@ -449,7 +467,7 @@ class ReaderService : AccessibilityService() {
     private fun onLongPress() {
         if (alwaysOn) {
             paused = !paused
-            tts?.stop()
+            stopSpeech()
             applyMode()
             toast(if (paused) "Paused" else "Tap-to-read resumed")
         } else readWhole()
@@ -957,7 +975,7 @@ class ReaderService : AccessibilityService() {
         if (e.device?.isVirtual == false && (e.isPrintingKey || k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_DEL))
             lastHardKey = System.currentTimeMillis()
         if ((k != KeyEvent.KEYCODE_VOLUME_UP && k != KeyEvent.KEYCODE_VOLUME_DOWN) || !prefs.getBoolean("vol_keys", true)) return false
-        val active = tts?.isSpeaking == true || System.currentTimeMillis() - lastSpoke < 5000L
+        val active = isTalking() || System.currentTimeMillis() - lastSpoke < 5000L
         if (!active) return false
         if (e.action == KeyEvent.ACTION_DOWN) {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -1067,7 +1085,7 @@ class ReaderService : AccessibilityService() {
         if (!selectHeld || (k != KeyEvent.KEYCODE_BUTTON_X && k != KeyEvent.KEYCODE_BUTTON_B && k != KeyEvent.KEYCODE_BUTTON_Y)) return false
         if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) when (k) {
             KeyEvent.KEYCODE_BUTTON_X -> if (selecting) disarm() else startCursor()
-            KeyEvent.KEYCODE_BUTTON_B -> tts?.stop()
+            KeyEvent.KEYCODE_BUTTON_B -> stopSpeech()
             else -> readWhole()
         }
         return true
@@ -1091,6 +1109,7 @@ class ReaderService : AccessibilityService() {
             info.motionEventSources = source
             serviceInfo = info
             mouseReading = on
+            if (!on) hidePointer()
             say(if (on) "Mouse reading on" else "Mouse reading off")
         } catch (e: Exception) {
             say("Mouse reading is not supported on this phone")
@@ -1098,11 +1117,43 @@ class ReaderService : AccessibilityService() {
     }
 
     override fun onMotionEvent(e: MotionEvent) {
-        if (!mouseReading || selecting || e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return
+        if (!mouseReading) return
+        showPointer(e.rawX, e.rawY)          // the system pointer is hidden while we watch the mouse
+        if (selecting || e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return
         if (Math.hypot((e.rawX - mouseX).toDouble(), (e.rawY - mouseY).toDouble()) < 4) return
         mouseX = e.rawX; mouseY = e.rawY
         main.removeCallbacks(hoverRead)
         main.postDelayed(hoverRead, 500L)          // wait until the pointer rests
+    }
+
+    private var pointer: View? = null
+
+    // Our own yellow pointer; touches and clicks pass through it
+    private fun showPointer(x: Float, y: Float) {
+        val size = (20 * resources.displayMetrics.density).toInt()
+        val lp = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            FLAG_NOT_FOCUSABLE or FLAG_NOT_TOUCHABLE or FLAG_LAYOUT_IN_SCREEN or FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT)
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = x.toInt() - size / 2
+        lp.y = y.toInt() - size / 2
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val old = pointer
+        if (old != null) { wm.updateViewLayout(old, lp); return }
+        pointer = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x99FFD600.toInt())
+                setStroke(size / 8, 0xFF000000.toInt())
+            }
+        }
+        wm.addView(pointer, lp)
+    }
+
+    private fun hidePointer() {
+        pointer?.let { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) }
+        pointer = null
     }
 
     private val hoverRead = Runnable {
@@ -1158,7 +1209,7 @@ class ReaderService : AccessibilityService() {
             sayTyped(word.ifBlank { if (fresh == " ") "space" else fresh })
         } else sayTyped(fresh)
     }
-    override fun onInterrupt() { tts?.stop() }
+    override fun onInterrupt() { stopSpeech() }
     override fun onDestroy() {
         try { accessibilityButtonController.unregisterAccessibilityButtonCallback(navCallback) } catch (e: Exception) {}
         if (::btn.isInitialized) wm.removeView(btn)

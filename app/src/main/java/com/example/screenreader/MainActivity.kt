@@ -24,6 +24,8 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.*
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -286,6 +288,52 @@ class MainActivity : Activity() {
         c.addView(tv); c.addView(sb)
     }
 
+    // ---------- built-in voice ----------
+    private fun downloadVoice(voice: String, b: Button, done: () -> Unit) {
+        b.isEnabled = false
+        Thread {
+            val dir = SherpaVoice.dir(this, voice).apply { mkdirs() }
+            fun open(url: String): java.io.InputStream {
+                val con = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                con.connectTimeout = 15000; con.readTimeout = 30000
+                if (con.responseCode != 200) throw java.io.IOException("server said ${con.responseCode}")
+                return con.inputStream
+            }
+            // writes to a temporary file first, so a broken download is never used
+            fun save(input: java.io.InputStream, file: java.io.File) {
+                file.parentFile?.mkdirs()
+                val part = java.io.File(file.path + ".part")
+                part.outputStream().use { input.copyTo(it, 65536) }
+                part.renameTo(file)
+            }
+            val error = try {
+                runOnUiThread { b.text = "Downloading, please wait…" }
+                if (voice == "tgl") {
+                    val base = "https://huggingface.co/willwade/mms-tts-multilingual-models-onnx/resolve/main/tgl/"
+                    for (name in listOf("tokens.txt", "model.onnx"))
+                        open(base + name).use { save(it, java.io.File(dir, name)) }
+                } else {
+                    val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-$voice-low.tar.bz2"
+                    open(url).use { raw ->
+                        val tar = TarArchiveInputStream(BZip2CompressorInputStream(raw.buffered()))
+                        while (true) {
+                            val entry = tar.nextTarEntry ?: break
+                            val file = java.io.File(dir, entry.name.substringAfter('/'))
+                            if (entry.isDirectory || !file.canonicalPath.startsWith(dir.canonicalPath + "/")) continue
+                            save(tar, file)
+                        }
+                    }
+                    java.io.File(dir, "ready").writeText("ok")
+                }
+                null
+            } catch (e: Exception) { e.message ?: "error" }
+            runOnUiThread {
+                b.isEnabled = true
+                if (error == null) done() else b.text = "Failed ($error). Tap to retry"
+            }
+        }.start()
+    }
+
     // ---------- tabs ----------
     private var curTab = 0
 
@@ -422,6 +470,28 @@ class MainActivity : Activity() {
             "Says each letter you type, then the word after a space. Passwords are read as “dot”.")
         toggle(root, "Speak typing: physical keyboard", "speak_hard_keys", false,
             "The same, for a USB or Bluetooth keyboard.")
+        toggle(root, "Use built-in voice (test)", "builtin_tts", false,
+            "Uses the app's own offline voice after you download one below. The Tagalog voice may skip numbers and read English badly. Typing still uses the phone's voice. The Tagalog model is for non-commercial use only.")
+        newCard(root).apply {
+            addView(text("Built-in voice (tap to download and use)", 15f, true))
+            val names = listOf("tgl" to "Tagalog", "amy" to "English, female", "ryan" to "English, male")
+            val buttons = ArrayList<Button>()
+            fun refresh() = names.forEachIndexed { i, (id, label) ->
+                val used = SherpaVoice.current(this@MainActivity) == id && SherpaVoice.isDownloaded(this@MainActivity, id)
+                buttons[i].text = if (used) "✓ $label" else if (SherpaVoice.isDownloaded(this@MainActivity, id)) label
+                    else "$label (download ${if (id == "tgl") "115" else "65"} MB)"
+            }
+            names.forEach { (id, _) ->
+                lateinit var b: Button
+                b = button("") {
+                    if (SherpaVoice.isDownloaded(this@MainActivity, id)) {
+                        prefs.edit().putString("builtin_voice", id).apply(); refresh()
+                    } else downloadVoice(id, b) { prefs.edit().putString("builtin_voice", id).apply(); refresh() }
+                }
+                buttons.add(b); addView(b)
+            }
+            refresh()
+        }
         toggle(root, "Read images (OCR)", "read_images", false,
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
         slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
