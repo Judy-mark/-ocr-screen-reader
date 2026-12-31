@@ -1,0 +1,3 @@
+<resources>
+    <string name="service_desc">Takes a screenshot and reads the text on screen aloud using OCR.</string>
+</resources>
