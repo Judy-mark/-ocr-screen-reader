@@ -1005,9 +1005,12 @@ class ReaderService : AccessibilityService() {
     // While it is speaking, the volume keys change the speech (accessibility) volume
     override fun onKeyEvent(e: KeyEvent): Boolean {
         val k = e.keyCode
-        ctrlTap(e)          // never consumes the key, so Ctrl+C and the like still work
+        if (prefs.getBoolean("key_test", false) && e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0)
+            toast("Key: " + KeyEvent.keyCodeToString(k) + (if (e.isCtrlPressed) " +Ctrl" else "") + (if (e.isAltPressed) " +Alt" else ""))
+        val kbOn = prefs.getBoolean("kb_keys", true)
+        if (kbOn) ctrlTap(e)          // never consumes the key, so Ctrl+C and the like still work
         // keyboard shortcuts: Ctrl+Alt+Space = on-screen cursor, Ctrl+Alt+F = mouse reading
-        if (e.isCtrlPressed && e.isAltPressed && (k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_F)) {
+        if (kbOn && e.isCtrlPressed && e.isAltPressed && (k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_F)) {
             if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
                 if (k == KeyEvent.KEYCODE_F) setMouseReading(!mouseReading)
                 else if (padMode) disarm() else startCursor()   // armed by Ctrl: show the cursor, do not cancel

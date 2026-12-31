@@ -1,1 +1,7 @@
-• Voices now show a flag and a name.
+Happy New Year! 🎉
+
+• Press Ctrl on a connected keyboard to do the same as the navigation bar button.
+• Ctrl+Alt+Space now shows the cursor even when reading is already armed.
+• While armed, rest the mouse pointer on text to hear it.
+• New "Keyboard shortcuts" switch to turn the shortcuts on or off.
+• New "Key test" switch to check which keys the app receives.

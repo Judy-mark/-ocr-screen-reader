@@ -438,6 +438,10 @@ class MainActivity : Activity() {
             addView(text("1. Tap the orange speaker button 🔊 (you can drag it anywhere; it shows by itself in games), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Everything the area touches is read.\n3. Long press the floating button to read the whole screen (the navigation bar double-press is optional in settings).\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
         }
         tab(root, 2)
+        toggle(root, "Key test", "key_test", false,
+            "Shows every key the app receives. Use only for checking, then turn off.")
+        toggle(root, "Keyboard shortcuts", "kb_keys", true,
+            "Ctrl = navigation bar button, Ctrl+Alt+Space = cursor, Ctrl+Alt+F = mouse reading.")
         toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
             "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
         tab(root, 1)
