@@ -43,7 +43,7 @@ class ReaderService : AccessibilityService() {
     private lateinit var overlay: SelView
     private lateinit var lp: WindowManager.LayoutParams
     private lateinit var olp: WindowManager.LayoutParams
-    private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val ocr by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
     private val main = Handler(Looper.getMainLooper())
     private val dispatchDelay = 20L          // ms between freeing the touch and sending it to the app
     private val longReplayMs = 600L          // length of the long press sent to the app
@@ -57,7 +57,7 @@ class ReaderService : AccessibilityService() {
     private val gameCat = HashMap<String, Boolean>()
     private val prefs by lazy { getSharedPreferences("sr", Context.MODE_PRIVATE) }
     private val readImages get() = prefs.getBoolean("read_images", false) || (inGame && prefs.getBoolean("auto_ocr_games", true))   // off = text data only, on = OCR only
-    private val alwaysOn get() = prefs.getBoolean("always_on", false)
+    private val alwaysOn = false       // always-on mode was removed; an old saved setting is ignored
     private var selecting = false
     private var quiet = false          // armed but not tinted yet, so the first screenshot is clean
     private var preAt = 0L
@@ -66,7 +66,7 @@ class ReaderService : AccessibilityService() {
     private var selY = 0f
     private val selectTimeout = Runnable { disarm() }
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-        main.post { updateGame(); applyMode(); applyStyle(); if (key == "rate" && p.getInt("rate", 0) == 0) initTts() }
+        main.post { applyEvents(); updateGame(); applyMode(); applyStyle(); if (key == "google_fil" || (key == "rate" && p.getInt("rate", 0) == 0)) initTts() }
     }
 
     // ---------------- TTS (follows the system default engine) ----------------
@@ -74,7 +74,9 @@ class ReaderService : AccessibilityService() {
     private var engine: String? = null
     private var ready = false
     private var pending: String? = null
-    private fun curEngine(): String? = Settings.Secure.getString(contentResolver, "tts_default_synth")
+    private fun curEngine(): String? =
+        if (prefs.getBoolean("google_fil", false)) "com.google.android.tts"
+        else Settings.Secure.getString(contentResolver, "tts_default_synth")
     private fun initTts() {
         ready = false
         engine = curEngine()
@@ -86,16 +88,46 @@ class ReaderService : AccessibilityService() {
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build())
+                if (prefs.getBoolean("google_fil", false) &&
+                    (tts?.setLanguage(java.util.Locale("fil", "PH")) ?: -1) < TextToSpeech.LANG_AVAILABLE)
+                    toast("Download the Filipino voice in Speech Services by Google")
                 ready = true
                 pending?.let { say(it) }; pending = null
             } else toast("TTS error: check your Text-to-speech settings")
         }, engine)
     }
+    private val voice by lazy { SherpaVoice() }
+
+    private fun isTalking() = tts?.isSpeaking == true || (prefs.getBoolean("builtin_tts", false) && voice.isSpeaking)
+
+    private fun stopSpeech() {
+        tts?.stop()
+        if (prefs.getBoolean("builtin_tts", false)) voice.stop()
+    }
+
     private fun say(t: String) {
+        if (prefs.getBoolean("builtin_tts", false) && !prefs.getBoolean("google_fil", false) && SherpaVoice.isDownloaded(this)) {
+            tts?.stop()
+            lastSpoke = System.currentTimeMillis()
+            val k = prefs.getInt("rate", 0)
+            voice.speak(this, t, if (k > 0) 0.4f + 0.1f * k else 1f, Runnable { main.post { sayWithPhone(t) } })
+        } else sayWithPhone(t)
+    }
+
+    private fun sayWithPhone(t: String) {
         val k = prefs.getInt("rate", 0)
         if (k > 0) tts?.setSpeechRate(0.4f + 0.1f * k)   // 0 = follow system
         lastSpoke = System.currentTimeMillis()
-        tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "sr")
+        var rest = t
+        var mode = TextToSpeech.QUEUE_FLUSH
+        val max = TextToSpeech.getMaxSpeechInputLength() - 1
+        while (rest.isNotEmpty()) {
+            var cut = rest.length
+            if (cut > max) cut = rest.lastIndexOf(' ', max).takeIf { it > 0 } ?: max
+            tts?.speak(rest.substring(0, cut), mode, null, "sr")
+            rest = rest.substring(cut).trimStart()
+            mode = TextToSpeech.QUEUE_ADD
+        }
     }
     private var lastSpoke = 0L
     private var lastText = ""
@@ -103,7 +135,7 @@ class ReaderService : AccessibilityService() {
     private fun speak(t: String) {
         // Spamming taps on the same text reads it only once
         val now = System.currentTimeMillis()
-        if (t == lastText && (tts?.isSpeaking == true || now - lastAt < 1500L)) return
+        if (t == lastText && (isTalking() || now - lastAt < 1500L)) return
         lastText = t; lastAt = now
         if (curEngine() != engine) { pending = t; initTts() }
         else if (!ready) pending = t
@@ -124,6 +156,7 @@ class ReaderService : AccessibilityService() {
     private inner class SelView(ctx: Context) : View(ctx) {
         var tint = false
         var rect: RectF? = null
+        var cursor: android.graphics.PointF? = null
         private val d = ctx.resources.displayMetrics.density
         private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFD600.toInt(); style = Paint.Style.STROKE; strokeWidth = 8f * d }
         private val box = Paint().apply { color = 0xFFFFD600.toInt(); style = Paint.Style.STROKE; strokeWidth = 6f }
@@ -134,6 +167,12 @@ class ReaderService : AccessibilityService() {
                 c.drawRoundRect(h, h, width - h, height - h, 28f * d, 28f * d, border)
             }
             rect?.let { c.drawRect(it, boxFill); c.drawRect(it, box) }
+            cursor?.let {
+                val at = IntArray(2); getLocationOnScreen(at)
+                c.drawCircle(it.x - at[0], it.y - at[1], 12f * d, boxFill)
+                c.drawCircle(it.x - at[0], it.y - at[1], 12f * d, box)
+                c.drawCircle(it.x - at[0], it.y - at[1], 2f * d, box)
+            }
         }
     }
 
@@ -155,7 +194,8 @@ class ReaderService : AccessibilityService() {
         token++; preOcr = null; ocrWant = false; wantArea = null
         cache = null                 // never answer from an older screen (e.g. before Control Center opened)
         refreshCache()
-        if (readImages) {
+        quiet = false
+        if (inGame && readImages) {
             val live = liveText()
             if (live != null) { preOcr = live; preAt = System.currentTimeMillis(); quiet = false }
             else { quiet = true; if (!ocrBusy) startOcr() }
@@ -166,8 +206,28 @@ class ReaderService : AccessibilityService() {
         main.postDelayed(selectTimeout, 10000L)
     }
 
+    // While armed, resting the mouse pointer on something reads it (works without Android 16)
+    private var armedX = -100f
+    private var armedY = -100f
+    private val armedRead = Runnable { if (selecting) readAt(armedX, armedY) }
+
+    private fun onArmedHover(e: MotionEvent): Boolean {
+        if (!selecting || mouseReading || !e.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) return false
+        if (e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return false
+        if (Math.hypot((e.rawX - armedX).toDouble(), (e.rawY - armedY).toDouble()) < 4) return true
+        armedX = e.rawX; armedY = e.rawY
+        main.removeCallbacks(armedRead)
+        main.postDelayed(armedRead, 500L)          // wait until the pointer rests
+        main.removeCallbacks(selectTimeout)
+        main.postDelayed(selectTimeout, 10000L)
+        return true
+    }
+
     private fun disarm() {
+        main.removeCallbacks(armedRead)
+        armedX = -100f; armedY = -100f
         selecting = false
+        endCursor()
         main.removeCallbacks(selectTimeout)
         overlay.rect = null
         applyMode()
@@ -246,6 +306,7 @@ class ReaderService : AccessibilityService() {
             if (selecting) handleSelect(e) else handleAlwaysOn(e)
             true
         }
+        overlay.setOnHoverListener { _, e -> onArmedHover(e) }
         olp = WindowManager.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             TYPE_ACCESSIBILITY_OVERLAY,
@@ -289,6 +350,7 @@ class ReaderService : AccessibilityService() {
         applyStyle()
         wm.addView(btn, lp)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        applyEvents()
         updateGame()
         applyMode()
 
@@ -300,21 +362,39 @@ class ReaderService : AccessibilityService() {
     private var lastBtn = 0L
     private val navCallback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
         override fun onClicked(controller: AccessibilityButtonController) {
-            if (!prefs.getBoolean("use_nav", true)) return
-            val now = System.currentTimeMillis()
-            if (!prefs.getBoolean("nav_double", false)) {
-                if (now - lastNavClick > 300L) { lastNavClick = now; onTap() }
-                return
-            }
-            if (now - lastNavClick < 500L) {          // double press = read the whole screen (optional)
-                lastNavClick = 0L
-                if (selecting) disarm()
-                tts?.stop()
-                readWhole()
-            } else {
-                lastNavClick = now
-                onTap()                               // single press = select to speak / stop reading
-            }
+            if (prefs.getBoolean("use_nav", true)) navPress()
+        }
+    }
+
+    // Shared by the navigation-bar button and the Ctrl key on a connected keyboard
+    private fun navPress() {
+        val now = System.currentTimeMillis()
+        if (!prefs.getBoolean("nav_double", false)) {
+            if (now - lastNavClick > 300L) { lastNavClick = now; onTap() }
+            return
+        }
+        if (now - lastNavClick < 500L) {          // double press = read the whole screen (optional)
+            lastNavClick = 0L
+            if (selecting) disarm()
+            stopSpeech()
+            readWhole()
+        } else {
+            lastNavClick = now
+            onTap()                               // single press = select to speak / stop reading
+        }
+    }
+
+    // Ctrl pressed and released by itself (no other key in between) = navigation-bar button
+    private var ctrlAlone = false
+
+    private fun ctrlTap(e: KeyEvent) {
+        val isCtrl = e.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || e.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
+        if (e.action == KeyEvent.ACTION_DOWN) {
+            if (!isCtrl) ctrlAlone = false
+            else if (e.repeatCount == 0) ctrlAlone = e.device?.isVirtual == false && !e.isAltPressed && !e.isShiftPressed && !e.isMetaPressed
+        } else if (isCtrl) {
+            if (ctrlAlone && !e.isCanceled && e.eventTime - e.downTime < 600L) navPress()
+            ctrlAlone = false
         }
     }
 
@@ -357,7 +437,7 @@ class ReaderService : AccessibilityService() {
             replay(sx, sy, ex, ey, (dur / prefs.getInt("swipe_speed", 3)).coerceAtLeast(30L))
             return
         }
-        if (read) readAt(sx, sy) else tts?.stop()   // reading never waits for the tap
+        if (read) readAt(sx, sy) else stopSpeech()   // reading never waits for the tap
         replay(sx, sy, sx, sy, dur)
     }
 
@@ -422,7 +502,7 @@ class ReaderService : AccessibilityService() {
 
     // ---------------- floating button ----------------
     private fun onTap() {
-        if (tts?.isSpeaking == true) { tts?.stop(); return }
+        if (isTalking()) { stopSpeech(); return }
         if (alwaysOn) return                     // always-on: the button only stops reading
         if (selecting) disarm() else arm()
     }
@@ -430,7 +510,7 @@ class ReaderService : AccessibilityService() {
     private fun onLongPress() {
         if (alwaysOn) {
             paused = !paused
-            tts?.stop()
+            stopSpeech()
             applyMode()
             toast(if (paused) "Paused" else "Tap-to-read resumed")
         } else readWhole()
@@ -454,14 +534,13 @@ class ReaderService : AccessibilityService() {
     private fun readAt(x: Float, y: Float) {
         Thread {
             val ocrOn = readImages
-            val items = freshCache() ?: buildItems(x.toInt(), y.toInt())
+            val items = freshCache() ?: buildItems(null, null)
             // in OCR mode, ignore made-up names and screen-sized labels so games still get OCR
             val m = itemAt(if (ocrOn) realText(items) else items, x.toInt(), y.toInt())
                 ?: if (ocrOn) null else batteryAt(x, y)
             main.post {
                 if (m != null) speak(m)
-                else if (!ocrOn) noText("No text found there")
-                else ocrRead(x, y)
+                else ocrRead(x, y)          // the app gave no text here: try OCR before beeping
             }
         }.start()
     }
@@ -469,7 +548,11 @@ class ReaderService : AccessibilityService() {
     private fun realText(items: List<Item>): List<Item> {
         val d = resources.displayMetrics
         val half = d.widthPixels.toLong() * d.heightPixels / 2
-        return items.filter { !it.generic && it.rect.width().toLong() * it.rect.height() < half }
+        val icon = 96 * d.density
+        return items.filter {
+            val small = it.rect.width() <= icon && it.rect.height() <= icon
+            (!it.generic || (!inGame && small)) && it.rect.width().toLong() * it.rect.height() < half
+        }
     }
 
     private fun ocrRead(x: Float, y: Float) {
@@ -564,7 +647,7 @@ class ReaderService : AccessibilityService() {
     // ---- fast lookup: a snapshot of every labelled item on screen, built in the background ----
     // A "group" is a row/card the user can tap (for example a chat in Messenger): its texts are read together
     private class Group(val rect: Rect, val label: String?)
-    private class Item(val rect: Rect, val label: String, val win: Int, val group: Group?, val self: Boolean, val generic: Boolean)
+    private class Item(val rect: Rect, val label: String, val win: Int, val group: Group?, val self: Boolean, val generic: Boolean, val system: Boolean)
     @Volatile private var cache: List<Item>? = null
     @Volatile private var cacheAt = 0L
     @Volatile private var cacheBuilding = false
@@ -589,20 +672,33 @@ class ReaderService : AccessibilityService() {
             val w = wi
             // status bar / Control Center: their icon names count as real text, even in OCR mode
             val system = root.packageName?.contains("systemui") == true
+            val youtube = root.packageName?.contains("youtube") == true
             fun walk(n: AccessibilityNodeInfo?, depth: Int, grp: Group?) {
-                if (n == null || depth > 60 || !n.isVisibleToUser) return
+                if (n == null || depth > 100 || !n.isVisibleToUser) return
                 val r = Rect()
                 n.getBoundsInScreen(r)
                 if (grp == null && px != null && py != null && !r.isEmpty && !r.contains(px, py)) return
                 val t = labelOf(n)
                 var g = grp
                 var self = false
-                if (g == null && depth > 0 && n.isClickable && n.childCount > 0) {
+                val dm = resources.displayMetrics
+                val panel = r.width().toLong() * r.height() > dm.widthPixels.toLong() * dm.heightPixels / 4
+                if (g == null && depth > 0 && n.isClickable && n.childCount > 0 && !panel) {
                     g = Group(Rect(r), t.takeIf { it.isNotBlank() })
                     self = true
                 }
+                // YouTube keeps the hidden player timer and seek bar in its data: leave those to OCR,
+                // which only sees what is really on the screen
+                if (youtube && (n.rangeInfo != null || isTimer(t))) {
+                    for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, g)
+                    return
+                }
                 val name = t.ifBlank { fallbackName(n, r) }
-                if (name.isNotBlank() && !r.isEmpty) items.add(Item(r, name, w, g, self, t.isBlank() && !system))
+                val panelTitle = panel && n.childCount > 0 && n.text.isNullOrBlank() && hasText(n, 0)
+                val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
+                val sbH = if (sbId > 0) resources.getDimensionPixelSize(sbId) else (28 * dm.density).toInt()
+                val statusIcon = system && t.isBlank() && r.bottom <= sbH + 8 * dm.density
+                if (name.isNotBlank() && !r.isEmpty && !panelTitle && !statusIcon) items.add(Item(r, name, w, g, self, t.isBlank() && !system, system))
                 for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1, g)
             }
             walk(root, 0, null)
@@ -614,7 +710,7 @@ class ReaderService : AccessibilityService() {
     // Texts to speak, without repeating what a labelled row already says
     private fun joinLabels(list: List<Item>): String {
         val out = ArrayList<String>()
-        val src = list.filter { it.group?.label == null || it.self }
+        val src = list.filter { (it.group?.label == null || it.self) && !it.label.startsWith("Unlabeled") }
             .sortedWith(compareBy<Item>({ it.rect.top / 30 }, { it.rect.left }))
         for (i in src) if (out.none { it.contains(i.label, true) }) out.add(i.label)
         return out.joinToString(". ")
@@ -630,15 +726,43 @@ class ReaderService : AccessibilityService() {
             val b = best
             if (b == null || i.win < b.win || (i.win == b.win && a < bestArea)) { best = i; bestArea = a }
         }
-        val hit = best ?: return null
+        val hit = best ?: return buttonAt(items, x, y) ?: nearest(items, x, y)
         val g = hit.group ?: return hit.label
-        g.label?.let { return it }
+        // apps: only the tapped text, unless "Read the whole row" is on
+        if (!hit.system && !prefs.getBoolean("whole_row", false))
+            return if (hit.label.startsWith("Unlabeled")) g.label ?: hit.label else hit.label
+        g.label?.let { label ->
+            if (!hit.system) return label
+            val inside = items.filter { it.group === g && !it.self && !it.generic }.map { it.label }
+            return (listOf(label) + inside.filter { !label.contains(it, true) }).distinct().joinToString(". ")
+        }
         val d = resources.displayMetrics
         val big = g.rect.width().toLong() * g.rect.height() > 0.5 * d.widthPixels * d.heightPixels
         val members = items.filter { it.group === g }
         if (big || members.size > 12) return hit.label
         return joinLabels(members).ifBlank { hit.label }
     }
+
+    // No text right under the finger, but inside a button or small row: read what that button says
+    private fun buttonAt(items: List<Item>, x: Int, y: Int): String? {
+        val g = items.mapNotNull { it.group }.filter { it.rect.contains(x, y) }
+            .minByOrNull { it.rect.width().toLong() * it.rect.height() } ?: return null
+        g.label?.let { return it }
+        val members = items.filter { it.group === g }
+        return if (members.size <= 3) joinLabels(members).ifBlank { null } else null
+    }
+
+    // The closest text within a small distance (32 dp) of the finger
+    private fun nearest(items: List<Item>, x: Int, y: Int): String? {
+        fun dist(r: Rect) = Math.hypot(maxOf(r.left - x, 0, x - r.right).toDouble(), maxOf(r.top - y, 0, y - r.bottom).toDouble())
+        val i = items.filter { !it.label.startsWith("Unlabeled") }.minByOrNull { dist(it.rect) } ?: return null
+        return if (dist(i.rect) <= 32 * resources.displayMetrics.density) i.label else null
+    }
+
+    // "1:23", "1:23 / 4:56" or "1 minute 23 seconds of 4 minutes"
+    private fun isTimer(t: String) =
+        t.matches(Regex("[-0-9:/ ]*[0-9]:[0-9]{2}[-0-9:/ ]*")) ||
+        t.matches(Regex("(?i)(([0-9]+ (hours?|minutes?|seconds?)|of)[ ,]*)+"))
 
     // Battery level, for when the status bar battery has no readable text
     private fun batteryAt(x: Float, y: Float): String? {
@@ -673,7 +797,9 @@ class ReaderService : AccessibilityService() {
     private fun labelOf(n: AccessibilityNodeInfo): String {
         val parts = ArrayList<String>()
         n.text?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-        n.contentDescription?.toString()?.takeIf { it.isNotBlank() && !parts.contains(it) }?.let { parts.add(it) }
+        // like Select to Speak: in apps, visible text wins over the longer description (which often repeats the name)
+        if (parts.isEmpty() || n.packageName?.contains("systemui") == true)
+            n.contentDescription?.toString()?.takeIf { it.isNotBlank() && !parts.contains(it) }?.let { parts.add(it) }
         if (parts.isEmpty()) n.tooltipText?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         if (parts.isEmpty()) n.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         if (parts.isEmpty()) return ""
@@ -737,7 +863,6 @@ class ReaderService : AccessibilityService() {
                 ?: itemAt(items, area.centerX(), area.centerY())
             main.post {
                 if (m != null) speak(m)
-                else if (!ocrOn) noText("No text found there")
                 else ocrRect(area)
             }
         }.start()
@@ -880,8 +1005,21 @@ class ReaderService : AccessibilityService() {
     // While it is speaking, the volume keys change the speech (accessibility) volume
     override fun onKeyEvent(e: KeyEvent): Boolean {
         val k = e.keyCode
+        ctrlTap(e)          // never consumes the key, so Ctrl+C and the like still work
+        // keyboard shortcuts: Ctrl+Alt+Space = on-screen cursor, Ctrl+Alt+F = mouse reading
+        if (e.isCtrlPressed && e.isAltPressed && (k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_F)) {
+            if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
+                if (k == KeyEvent.KEYCODE_F) setMouseReading(!mouseReading)
+                else if (padMode) disarm() else startCursor()   // armed by Ctrl: show the cursor, do not cancel
+            }
+            return true
+        }
+        if (cursorKey(e) || padShortcut(e)) return true
+        // remember typing on a real (physical) keyboard
+        if (e.device?.isVirtual == false && (e.isPrintingKey || k == KeyEvent.KEYCODE_SPACE || k == KeyEvent.KEYCODE_DEL))
+            lastHardKey = System.currentTimeMillis()
         if ((k != KeyEvent.KEYCODE_VOLUME_UP && k != KeyEvent.KEYCODE_VOLUME_DOWN) || !prefs.getBoolean("vol_keys", true)) return false
-        val active = tts?.isSpeaking == true || System.currentTimeMillis() - lastSpoke < 5000L
+        val active = isTalking() || System.currentTimeMillis() - lastSpoke < 5000L
         if (!active) return false
         if (e.action == KeyEvent.ACTION_DOWN) {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -894,8 +1032,227 @@ class ReaderService : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         if (e?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) updateGame()
+        if (e?.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) speakTyping(e)
     }
-    override fun onInterrupt() { tts?.stop() }
+
+    private var lastHardKey = 0L
+
+    // ---------- on-screen cursor for keyboard and gamepad ----------
+    private var padMode = false
+    private var selectHeld = false
+    private var stickX = 0f
+    private var stickY = 0f
+
+    private fun startCursor() {
+        if (!selecting) arm()
+        padMode = true
+        val d = resources.displayMetrics
+        overlay.cursor = android.graphics.PointF(d.widthPixels / 2f, d.heightPixels / 2f)
+        // the overlay needs focus to receive the analog stick
+        olp.flags = olp.flags and FLAG_NOT_FOCUSABLE.inv()
+        wm.updateViewLayout(overlay, olp)
+        overlay.isFocusableInTouchMode = true
+        overlay.requestFocus()
+        overlay.setOnGenericMotionListener { _, m -> onStick(m) }
+        overlay.invalidate()
+    }
+
+    private fun endCursor() {
+        if (!padMode) return
+        padMode = false
+        stickX = 0f; stickY = 0f
+        main.removeCallbacks(stickTick)
+        overlay.cursor = null
+        olp.flags = olp.flags or FLAG_NOT_FOCUSABLE
+        if (overlay.isAttachedToWindow) wm.updateViewLayout(overlay, olp)
+    }
+
+    private fun moveCursor(dx: Float, dy: Float) {
+        val c = overlay.cursor ?: return
+        val d = resources.displayMetrics
+        c.x = (c.x + dx).coerceIn(0f, d.widthPixels - 1f)
+        c.y = (c.y + dy).coerceIn(0f, d.heightPixels - 1f)
+        main.removeCallbacks(selectTimeout)
+        main.postDelayed(selectTimeout, 10000L)
+        overlay.invalidate()
+    }
+
+    private fun onStick(m: MotionEvent): Boolean {
+        if (!padMode || !m.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) return false
+        val x = m.getAxisValue(MotionEvent.AXIS_X)          // left stick
+        val y = m.getAxisValue(MotionEvent.AXIS_Y)
+        val move = Math.hypot(x.toDouble(), y.toDouble()) > 0.2          // ignore stick drift
+        stickX = if (move) x else 0f
+        stickY = if (move) y else 0f
+        main.removeCallbacks(stickTick)
+        if (move) stickTick.run()
+        return true
+    }
+
+    private val stickTick = object : Runnable {
+        override fun run() {
+            if (!padMode || (stickX == 0f && stickY == 0f)) return
+            val step = prefs.getInt("stick_speed", 10) * 1.5f * resources.displayMetrics.density
+            moveCursor(stickX * step, stickY * step)
+            main.postDelayed(this, 16L)
+        }
+    }
+
+    // While the cursor is shown: arrows/D-pad move, Enter or A reads, Esc or B cancels
+    private fun cursorKey(e: KeyEvent): Boolean {
+        if (!padMode) return false
+        val down = e.action == KeyEvent.ACTION_DOWN
+        val step = prefs.getInt("stick_speed", 10) * 4f * resources.displayMetrics.density
+        when (e.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (down) moveCursor(-step, 0f)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (down) moveCursor(step, 0f)
+            KeyEvent.KEYCODE_DPAD_UP -> if (down) moveCursor(0f, -step)
+            KeyEvent.KEYCODE_DPAD_DOWN -> if (down) moveCursor(0f, step)
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> if (!down) {
+                val c = overlay.cursor ?: return true
+                val x = c.x; val y = c.y
+                disarm()
+                main.postDelayed({ readAt(x, y) }, 80L)
+            }
+            KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> if (!down) disarm()
+            else -> return false
+        }
+        return true
+    }
+
+    // Gamepad: hold Select, then X = cursor, B = stop, Y = read the whole screen
+    private fun padShortcut(e: KeyEvent): Boolean {
+        if (!prefs.getBoolean("gamepad", false)) return false
+        if (e.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) { selectHeld = e.action == KeyEvent.ACTION_DOWN; return false }
+        val k = e.keyCode
+        if (!selectHeld || (k != KeyEvent.KEYCODE_BUTTON_X && k != KeyEvent.KEYCODE_BUTTON_B && k != KeyEvent.KEYCODE_BUTTON_Y)) return false
+        if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) when (k) {
+            KeyEvent.KEYCODE_BUTTON_X -> if (selecting) disarm() else startCursor()
+            KeyEvent.KEYCODE_BUTTON_B -> stopSpeech()
+            else -> readWhole()
+        }
+        return true
+    }
+
+    // ---------- mouse reading (Android 16+): read what the pointer rests on ----------
+    private var mouseReading = false          // never saved: always off after a restart
+    private var mouseX = 0f
+    private var mouseY = 0f
+    private var lastHover: String? = null
+
+    private fun setMouseReading(on: Boolean) {
+        main.removeCallbacks(hoverRead)
+        lastHover = null
+        val info = serviceInfo ?: return
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 36) throw UnsupportedOperationException()
+            val source = if (on) android.view.InputDevice.SOURCE_MOUSE else 0
+            // "observed" keeps the mouse working normally; if this call is missing, nothing is changed
+            info.javaClass.getMethod("setObservedMotionEventSources", Int::class.javaPrimitiveType).invoke(info, source)
+            info.motionEventSources = source
+            serviceInfo = info
+            mouseReading = on
+            if (!on) hidePointer()
+            say(if (on) "Mouse reading on" else "Mouse reading off")
+        } catch (e: Exception) {
+            say("Mouse reading is not supported on this phone")
+        }
+    }
+
+    override fun onMotionEvent(e: MotionEvent) {
+        if (!mouseReading) return
+        showPointer(e.rawX, e.rawY)          // the system pointer is hidden while we watch the mouse
+        if (selecting || e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return
+        if (Math.hypot((e.rawX - mouseX).toDouble(), (e.rawY - mouseY).toDouble()) < 4) return
+        mouseX = e.rawX; mouseY = e.rawY
+        main.removeCallbacks(hoverRead)
+        main.postDelayed(hoverRead, 500L)          // wait until the pointer rests
+    }
+
+    private var pointer: View? = null
+
+    // Our own yellow pointer; touches and clicks pass through it
+    private fun showPointer(x: Float, y: Float) {
+        val size = (20 * resources.displayMetrics.density).toInt()
+        val lp = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            FLAG_NOT_FOCUSABLE or FLAG_NOT_TOUCHABLE or FLAG_LAYOUT_IN_SCREEN or FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT)
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = x.toInt() - size / 2
+        lp.y = y.toInt() - size / 2
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val old = pointer
+        if (old != null) { wm.updateViewLayout(old, lp); return }
+        pointer = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x99FFD600.toInt())
+                setStroke(size / 8, 0xFF000000.toInt())
+            }
+        }
+        wm.addView(pointer, lp)
+    }
+
+    private fun hidePointer() {
+        pointer?.let { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) }
+        pointer = null
+    }
+
+    private val hoverRead = Runnable {
+        val x = mouseX.toInt(); val y = mouseY.toInt()
+        Thread {
+            val m = itemAt(buildItems(null, null), x, y)
+            main.post {
+                if (mouseReading && m != null && m != lastHover) speak(m)
+                lastHover = m
+            }
+        }.start()
+    }
+
+    private fun sayTyped(t: String) {
+        val k = prefs.getInt("rate", 0)
+        val normal = if (k > 0) 0.4f + 0.1f * k
+            else Settings.Secure.getInt(contentResolver, "tts_default_rate", 100) / 100f
+        tts?.setSpeechRate(normal * 1.4f)
+        lastSpoke = System.currentTimeMillis()
+        tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "typing")
+        tts?.setSpeechRate(normal)          // normal reading keeps its own speed
+    }
+
+    // Listen to text changes only while a typing switch is on (saves battery)
+    private fun applyEvents() {
+        val info = serviceInfo ?: return
+        var types = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (prefs.getBoolean("speak_soft_keys", false) || prefs.getBoolean("speak_hard_keys", false))
+            types = types or AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        if (info.eventTypes != types) { info.eventTypes = types; serviceInfo = info }
+    }
+
+    // Says each typed letter, the finished word after a space or punctuation, and a deleted letter
+    private fun speakTyping(e: AccessibilityEvent) {
+        val hard = System.currentTimeMillis() - lastHardKey < 700L
+        if (!prefs.getBoolean(if (hard) "speak_hard_keys" else "speak_soft_keys", false) || !ready) return
+        if (e.className?.toString()?.endsWith("EditText") != true && e.source?.isEditable != true) return
+        if (e.isPassword) { if (e.addedCount > 0) sayTyped("dot"); return }
+        val text = e.text.joinToString("")
+        val before = e.beforeText?.toString() ?: ""
+        val from = e.fromIndex
+        if (from < 0 || e.addedCount < 0 || e.removedCount < 0 ||
+            from + e.addedCount > text.length || from + e.removedCount > before.length) return
+        val added = text.substring(from, from + e.addedCount)
+        val removed = before.substring(from, from + e.removedCount)
+        val same = added.commonPrefixWith(removed).length
+        val fresh = added.substring(same)
+        if (fresh.isEmpty()) {
+            val gone = removed.substring(same)
+            if (gone.length == 1) sayTyped(if (gone == " ") "space deleted" else "$gone deleted")
+        } else if (fresh.all { !it.isLetterOrDigit() }) {
+            val word = text.substring(0, from + same).takeLastWhile { !it.isWhitespace() }
+            sayTyped(word.ifBlank { if (fresh == " ") "space" else fresh })
+        } else sayTyped(fresh)
+    }
+    override fun onInterrupt() { stopSpeech() }
     override fun onDestroy() {
         try { accessibilityButtonController.unregisterAccessibilityButtonCallback(navCallback) } catch (e: Exception) {}
         if (::btn.isInitialized) wm.removeView(btn)

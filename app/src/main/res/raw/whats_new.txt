@@ -1,1 +1,0 @@
-• Voices now show a flag and a name.

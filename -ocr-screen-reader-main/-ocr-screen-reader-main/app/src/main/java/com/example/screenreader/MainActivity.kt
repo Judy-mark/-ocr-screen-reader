@@ -24,8 +24,6 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.*
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -53,10 +51,7 @@ class MainActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         prefs = getSharedPreferences("sr", Context.MODE_PRIVATE)
-        gaming = if (prefs.getBoolean("theme_system", false))
-            resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
-                android.content.res.Configuration.UI_MODE_NIGHT_YES
-        else prefs.getBoolean("dark", true)
+        gaming = prefs.getBoolean("dark", true)
         if (gaming) {
             bg = 0xFF0A0A10.toInt(); cardBg = 0xFF16161F.toInt(); accent = 0xFFE5173F.toInt()
             edge = 0xFF5A0F1E.toInt(); tx = 0xFFF4F4F8.toInt(); sub = 0xFF9C9CB0.toInt()
@@ -264,7 +259,7 @@ class MainActivity : Activity() {
             trackTintList = ColorStateList(arrayOf(on, intArrayOf()), intArrayOf((accent and 0xFFFFFF) or 0x66000000, 0x55888899))
             setOnCheckedChangeListener { _, v ->
                 prefs.edit().putBoolean(key, v).apply()
-                if (key == "dark" || key == "theme_system") recreate()
+                if (key == "dark") recreate()
                 onChange?.invoke(v)
             }
         })
@@ -289,112 +284,6 @@ class MainActivity : Activity() {
             })
         }
         c.addView(tv); c.addView(sb)
-    }
-
-    // ---------- built-in voice ----------
-    private fun downloadVoice(voice: String, b: Button, bar: ProgressBar, done: () -> Unit) {
-        b.isEnabled = false
-        Thread {
-            val dir = SherpaVoice.dir(this, voice).apply { mkdirs() }
-            fun open(url: String): java.io.InputStream {
-                val con = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                con.connectTimeout = 15000; con.readTimeout = 30000
-                if (con.responseCode != 200) throw java.io.IOException("server said ${con.responseCode}")
-                val total = con.contentLengthLong
-                return object : java.io.FilterInputStream(con.inputStream) {
-                    var got = 0L
-                    var shown = -1L
-                    fun count(n: Int): Int {
-                        if (n > 0 && total > 0) {
-                            got += n
-                            val pct = got * 100 / total
-                            if (pct != shown) {
-                                shown = pct
-                                runOnUiThread { bar.visibility = View.VISIBLE; bar.progress = pct.toInt(); b.text = "Downloading… $pct%" }
-                            }
-                        }
-                        return n
-                    }
-                    override fun read(): Int { val c = super.read(); if (c >= 0) count(1); return c }
-                    override fun read(buf: ByteArray, off: Int, len: Int): Int = count(super.read(buf, off, len))
-                }
-            }
-            // writes to a temporary file first, so a broken download is never used
-            fun save(input: java.io.InputStream, file: java.io.File) {
-                file.parentFile?.mkdirs()
-                val part = java.io.File(file.path + ".part")
-                part.outputStream().use { input.copyTo(it, 65536) }
-                part.renameTo(file)
-            }
-            val error = try {
-                runOnUiThread { b.text = "Downloading, please wait…" }
-                if (voice == "tgl") {
-                    val base = "https://huggingface.co/willwade/mms-tts-multilingual-models-onnx/resolve/main/tgl/"
-                    for (name in listOf("tokens.txt", "model.onnx"))
-                        open(base + name).use { save(it, java.io.File(dir, name)) }
-                } else {
-                    val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-${SherpaVoice.piper(voice)}.tar.bz2"
-                    open(url).use { raw ->
-                        val tar = TarArchiveInputStream(BZip2CompressorInputStream(raw.buffered()))
-                        while (true) {
-                            val entry = tar.nextTarEntry ?: break
-                            val file = java.io.File(dir, entry.name.substringAfter('/'))
-                            if (entry.isDirectory || !file.canonicalPath.startsWith(dir.canonicalPath + "/")) continue
-                            save(tar, file)
-                        }
-                    }
-                    java.io.File(dir, "ready").writeText("ok")
-                }
-                null
-            } catch (e: Exception) { e.message ?: "error" }
-            runOnUiThread {
-                b.isEnabled = true
-                bar.visibility = View.GONE
-                if (error == null) done() else b.text = "Failed ($error). Tap to retry"
-            }
-        }.start()
-    }
-
-    // ---------- tabs ----------
-    private var curTab = 0
-
-    // Marks that the cards added after this belong to tab n
-    private fun tab(root: LinearLayout, n: Int) = root.addView(View(this).apply { tag = n })
-
-    private fun tabbed(root: LinearLayout) {
-        val names = listOf("Home", "Reading", "Button", "TTS", "More")
-        val pages = names.map { page().apply { setPadding(dp(16), 0, dp(16), dp(24)) } }
-        val head = page().apply { setPadding(dp(16), dp(12), dp(16), dp(8)) }
-        val children = (0 until root.childCount).map { root.getChildAt(it) }
-        root.removeAllViews()
-        head.addView(children.first())                    // the app header stays on top
-        var n = 0
-        for (v in children.drop(1)) {
-            val t = v.tag
-            if (t is Int) n = t else pages[n].addView(v)
-        }
-        val scroll = ScrollView(this)
-        val bar = LinearLayout(this)
-        val labels = names.map { text(it, 14f, true).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(10)) } }
-        fun show(i: Int) {
-            curTab = i
-            scroll.removeAllViews(); scroll.addView(pages[i]); scroll.scrollTo(0, 0)
-            labels.forEachIndexed { k, l ->
-                l.setTextColor(if (k == i) 0xFFFFFFFF.toInt() else sub)
-                l.background = rounded(if (k == i) accent else cardBg, edge, 20, 1)
-            }
-        }
-        labels.forEachIndexed { i, l ->
-            bar.addView(l, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(3); marginEnd = dp(3) })
-            l.setOnClickListener { show(i) }
-        }
-        head.addView(bar)
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
-            addView(head)
-            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
-        })
-        show(curTab)
     }
 
     private fun showSettings() {
@@ -437,10 +326,8 @@ class MainActivity : Activity() {
             addView(text("Select to speak", 17f, true, accent))
             addView(text("1. Tap the orange speaker button 🔊 (you can drag it anywhere; it shows by itself in games), or tap the accessibility button in the navigation bar.\n2. Tap the text you want to hear, or drag over an area. Everything the area touches is read.\n3. Long press the floating button to read the whole screen (the navigation bar double-press is optional in settings).\n\nNothing watches your touches until you tap the button, so your game stays fast.", 14f))
         }
-        tab(root, 2)
         toggle(root, "Use accessibility button (navigation bar)", "use_nav", true,
             "Start Select to speak from the accessibility button in the navigation bar. Press once to select, press twice quickly to read the whole screen. Turn this off if you only use the floating button.")
-        tab(root, 1)
         run {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val mx = am.getStreamMaxVolume(AudioManager.STREAM_ACCESSIBILITY)
@@ -469,7 +356,6 @@ class MainActivity : Activity() {
         root.addView(button("Forget auto-detected games") { prefs.edit().remove("auto_found2").apply(); toast("Cleared") })
         toggle(root, "Turn on OCR automatically in games", "auto_ocr_games", true,
             "When a game is in front, Read images (OCR) is used automatically, because games usually give no text data. In other apps it follows the “Read images (OCR)” switch.")
-        tab(root, 2)
         toggle(root, "Double-press reads the whole screen", "nav_double", false,
             "Off by default so an accidental double press does nothing extra. On: pressing the navigation bar button twice quickly reads everything on the screen.")
         toggle(root, "Show floating button automatically in games", "auto_games", true,
@@ -477,7 +363,14 @@ class MainActivity : Activity() {
         root.addView(button("Choose game apps") { pickGames() })
         toggle(root, "Show floating button", "show_float", false,
             "Turn this off to use only the accessibility button in the navigation bar, like Select to Speak. To set it up: Android Settings > Accessibility > OCR Screen Reader > Shortcut / Accessibility button. With gesture navigation, Android shows a small floating accessibility button instead.")
-        tab(root, 1)
+        toggle(root, "Always-on hold to read (advanced)", "always_on", false,
+            "Off by default. When on, the app watches every touch so you can rest a finger on text to read it. This can delay taps and swipes in games, so normally use the speaker button instead. With it on, the button only stops reading (long press = pause).")
+        toggle(root, "Hold to read", "hold_mode", true,
+            "Always-on mode only. On: rest your finger on text without moving and it is read (the phone vibrates). The app does not get that touch, so nothing is pressed. A quick tap or a swipe works normally in the app. After a hold, slide to other text and rest again to read it. Off: every tap reads and also presses (the tap is never delayed).")
+        slider(root, "Hold time", "hold_ms", 300, 1500, 400) { "$it ms" }
+        toggle(root, "Long press in apps", "long_press", true,
+            "Keep your finger on the screen longer than the long press time. The phone vibrates again, and when you lift your finger the app gets a real long press (for example Facebook reactions). You can slide to a reaction before lifting.")
+        slider(root, "Long press time", "long_ms", 600, 3000, 1000) { "$it ms" }
         toggle(root, "Live capture (faster, uses more battery)", "live_capture", false,
             "Keeps reading the screen in the background so the text is ready when you tap. Android asks for screen-capture permission and shows a notification while it is on. Off by default.") { on ->
             if (on) {
@@ -485,64 +378,23 @@ class MainActivity : Activity() {
                 startActivityForResult(mpm.createScreenCaptureIntent(), 77)
             } else stopService(Intent(this, CaptureService::class.java))
         }
-        toggle(root, "Read the whole row", "whole_row", false,
-            "Off: reads only the text you tap, for example just the comment. On: reads everything in the row, such as the name, message and time.")
-        toggle(root, "Speak typing: on-screen keyboard", "speak_soft_keys", false,
-            "Says each letter you type, then the word after a space. Passwords are read as “dot”.")
-        toggle(root, "Speak typing: physical keyboard", "speak_hard_keys", false,
-            "The same, for a USB or Bluetooth keyboard.")
         toggle(root, "Read images (OCR)", "read_images", false,
             "Off: reads only the text data that apps provide to screen readers, like Select to Speak does. It starts instantly, but games and images have no text to read. On: still uses the app's text first, and reads by OCR on a screenshot where there is none, so text in games and images can be read.")
         slider(root, "Small slide still counts as a tap", "slide_tol", 8, 80, 24) { "$it dp" }
-        root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides select a dragged area.", 13f, false, sub))
-        tab(root, 2)
+        root.addView(text("A slide shorter than this is treated as a tap, so it still reads. Longer slides are swipes or a dragged area.", 13f, false, sub))
+        slider(root, "Swipe speed", "swipe_speed", 1, 6, 3) { "${it}x" }
+        root.addView(text("Swipes are passed to the app right after you lift your finger. Higher = they arrive sooner, but scrolling goes a bit further.", 13f, false, sub))
         slider(root, "Button opacity", "opacity", 20, 100, 90) { "$it%" }
         slider(root, "Button size", "size", 30, 90, 44) { "$it dp" }
-        toggle(root, "Gamepad controls", "gamepad", false,
-            "Hold Select, then press X for the cursor, Y to read the whole screen, B to stop. Left stick moves the cursor, A reads.")
-        slider(root, "Cursor speed (gamepad and keyboard)", "stick_speed", 1, 30, 10) { "$it" }
-        tab(root, 1)
-        slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
-        tab(root, 3)
-        toggle(root, "Filipino voice (Google)", "google_fil", false,
-            "Reads with Google's Filipino voice, whatever the phone's preferred engine is. Needs Speech Services by Google with Filipino downloaded. Overrides the built-in voice.")
         slider(root, "Speech speed", "rate", 0, 16, 0) { if (it == 0) "follow system" else "%.1fx".format(0.4 + 0.1 * it) }
-        toggle(root, "Use built-in voice (test)", "builtin_tts", false,
-            "Uses the app's own offline voice after you download one below. The Tagalog voice may skip numbers and read English badly. Typing still uses the phone's voice. The Tagalog model is for non-commercial use only.")
-        newCard(root).apply {
-            addView(text("Built-in voices", 15f, true))
-            val now = text("", 13f, false, sub)
-            fun refresh() {
-                val id = SherpaVoice.current(this@MainActivity)
-                val name = SherpaVoice.VOICES.firstOrNull { it[0] == id }?.get(1) ?: id
-                now.text = if (SherpaVoice.isDownloaded(this@MainActivity, id)) "Current: $name" else "No voice downloaded yet"
-            }
-            val bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal)
-                .apply { max = 100; visibility = View.GONE }
-            lateinit var b: Button
-            b = button("Choose language and voice") {
-                val items = SherpaVoice.VOICES.map {
-                    if (SherpaVoice.isDownloaded(this@MainActivity, it[0])) "✓ ${it[1]}" else "${it[1]}  •  ${it[2]} MB"
-                }.toTypedArray()
-                AlertDialog.Builder(this@MainActivity).setTitle("Tap to download or use")
-                    .setItems(items) { _, i ->
-                        val id = SherpaVoice.VOICES[i][0]
-                        val use = { prefs.edit().putString("builtin_voice", id).apply(); b.text = "Choose language and voice"; refresh() }
-                        if (SherpaVoice.isDownloaded(this@MainActivity, id)) use() else downloadVoice(id, b, bar, use)
-                    }.show()
-            }
-            addView(now); addView(b); addView(bar)
-            refresh()
-        }
-        tab(root, 4)
-        toggle(root, "Follow device theme", "theme_system", false, "Dark or light, the same as the phone. Overrides the switch below.")
+        slider(root, "Text search distance from touch", "radius", 40, 300, 120) { "$it px" }
         toggle(root, "Gaming theme (dark)", "dark", true, "Off = light theme.")
         toggle(root, "Check for updates automatically", "auto_update", true,
             "When you open the app, it checks once in a while for a new version and shows what is new. Only the version number is requested.")
         root.addView(button("Check for updates") { checkUpdate(true) })
         root.addView(button("What's new") { showWhatsNew() })
         root.addView(button("Show intro again") { showStep(0) })
-        tabbed(root)
+        screen(root)
     }
 
     // ---------- updates ----------
